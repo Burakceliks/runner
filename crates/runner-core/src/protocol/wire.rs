@@ -187,6 +187,10 @@ pub fn snapshot_header(id: u64, subscriber: u64, snapshot: &TerminalSnapshot) ->
         }
         None => frame.payload.push(0),
     }
+    frame.payload.push(match snapshot.format {
+        super::terminal::SnapshotFormat::Vt => 0,
+        super::terminal::SnapshotFormat::GhosttyBinary => 1,
+    });
     frame
         .payload
         .extend_from_slice(&snapshot.cols.to_le_bytes());

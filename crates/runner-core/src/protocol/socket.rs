@@ -518,6 +518,11 @@ impl SocketTransport {
                     }),
                     _ => return Err(wire::invalid("invalid snapshot activity tag")),
                 };
+                let format = match binary.take(1)?[0] {
+                    0 => crate::protocol::terminal::SnapshotFormat::Vt,
+                    1 => crate::protocol::terminal::SnapshotFormat::GhosttyBinary,
+                    _ => return Err(wire::invalid("invalid snapshot format tag")),
+                };
                 let cols = binary.u16()?;
                 let rows = binary.u16()?;
                 let unfinished_len = binary.u64()? as usize;
@@ -528,6 +533,7 @@ impl SocketTransport {
                     pending.snapshot = Some(TerminalSnapshot {
                         seq,
                         activity,
+                        format,
                         cols,
                         rows,
                         bytes: Vec::new(),
@@ -1026,20 +1032,24 @@ mod tests {
 
     #[test]
     fn snapshot_header_round_trips_activity_provenance() {
-        for activity in [
-            Some(crate::protocol::terminal::TerminalSnapshotActivity {
-                output_seq: 52,
-                tui_ready_seq: 51,
-                first_paint_seq: 12,
-                paint_seq: 50,
-            }),
-            None,
+        for (activity, format) in [
+            (
+                Some(crate::protocol::terminal::TerminalSnapshotActivity {
+                    output_seq: 52,
+                    tui_ready_seq: 51,
+                    first_paint_seq: 12,
+                    paint_seq: 50,
+                }),
+                crate::protocol::terminal::SnapshotFormat::GhosttyBinary,
+            ),
+            (None, crate::protocol::terminal::SnapshotFormat::Vt),
         ] {
             let root = tempfile::tempdir().unwrap();
             let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
             let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
             let expected = TerminalSnapshot {
                 seq: 55,
+                format,
                 cols: 100,
                 rows: 32,
                 bytes: b"hello".to_vec(),
@@ -1089,6 +1099,7 @@ mod tests {
             let attachment = socket.attach("session-1").unwrap();
             assert_eq!(attachment.subscriber_id, 9);
             assert_eq!(attachment.snapshot.seq, expected.seq);
+            assert_eq!(attachment.snapshot.format, expected.format);
             assert_eq!(attachment.snapshot.cols, expected.cols);
             assert_eq!(attachment.snapshot.rows, expected.rows);
             assert_eq!(attachment.snapshot.bytes, expected.bytes);

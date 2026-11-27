@@ -1,8 +1,6 @@
 //! OSC 0/2 and RIS (`ESC c`) title stream parser.
 //! Keeps VT sequence parsing inside `runner-terminal` so callers such as
-//! runtime title classifiers never depend on `vte` directly.
-
-use alacritty_terminal::vte;
+//! runtime title classifiers never depend on any VT engine directly.
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TitleEvent {
@@ -10,37 +8,22 @@ pub enum TitleEvent {
     Reset,
 }
 
-#[derive(Default)]
-pub struct TitleParser {
-    parser: vte::Parser,
+#[derive(Clone, Copy, Default)]
+enum State {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Osc,
+    OscEscape,
+    String,
+    StringEscape,
 }
 
 #[derive(Default)]
-struct Collector(Vec<TitleEvent>);
-
-impl vte::Perform for Collector {
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if !matches!(params.first(), Some(selector) if *selector == b"0" || *selector == b"2") {
-            return;
-        }
-        let mut raw = Vec::new();
-        for (index, part) in params.iter().skip(1).enumerate() {
-            if index > 0 {
-                raw.push(b';');
-            }
-            raw.extend_from_slice(part);
-        }
-        match String::from_utf8(raw) {
-            Ok(title) if !title.is_empty() => self.0.push(TitleEvent::Set(title)),
-            _ => self.0.push(TitleEvent::Reset),
-        }
-    }
-
-    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
-        if !ignore && intermediates.is_empty() && byte == b'c' {
-            self.0.push(TitleEvent::Reset);
-        }
-    }
+pub struct TitleParser {
+    state: State,
+    osc: Vec<u8>,
 }
 
 impl TitleParser {
@@ -49,9 +32,120 @@ impl TitleParser {
     }
 
     pub fn advance(&mut self, bytes: &[u8]) -> Vec<TitleEvent> {
-        let mut events = Collector::default();
-        self.parser.advance(&mut events, bytes);
-        events.0
+        let mut events = Vec::new();
+        for &byte in bytes {
+            match self.state {
+                State::Ground => {
+                    if byte == 0x1b {
+                        self.state = State::Escape;
+                    }
+                }
+                State::Escape => match byte {
+                    b']' => {
+                        self.osc.clear();
+                        self.state = State::Osc;
+                    }
+                    b'P' | b'X' | b'^' | b'_' => {
+                        self.state = State::String;
+                    }
+                    b'c' => {
+                        events.push(TitleEvent::Reset);
+                        self.state = State::Ground;
+                    }
+                    0x20..=0x2f => {
+                        self.state = State::EscapeIntermediate;
+                    }
+                    0x1b => {
+                        self.state = State::Escape;
+                    }
+                    _ => {
+                        self.state = State::Ground;
+                    }
+                },
+                State::EscapeIntermediate => match byte {
+                    0x20..=0x2f => {}
+                    0x1b => self.state = State::Escape,
+                    _ => self.state = State::Ground,
+                },
+                State::Osc => match byte {
+                    0x07 => {
+                        self.finish_osc(&mut events);
+                        self.state = State::Ground;
+                    }
+                    0x1b => {
+                        self.state = State::OscEscape;
+                    }
+                    0x18 | 0x1a => {
+                        self.osc.clear();
+                        self.state = State::Ground;
+                    }
+                    _ => {
+                        // Ignore C0 controls inside OSC matching VT100 osc_string.
+                        if byte >= 0x20 {
+                            self.osc.push(byte);
+                        }
+                    }
+                },
+                State::OscEscape => match byte {
+                    b'\\' => {
+                        self.finish_osc(&mut events);
+                        self.state = State::Ground;
+                    }
+                    b']' => {
+                        self.osc.clear();
+                        self.state = State::Osc;
+                    }
+                    b'P' | b'X' | b'^' | b'_' => {
+                        self.osc.clear();
+                        self.state = State::String;
+                    }
+                    b'c' => {
+                        self.osc.clear();
+                        events.push(TitleEvent::Reset);
+                        self.state = State::Ground;
+                    }
+                    0x1b => {
+                        self.osc.clear();
+                        self.state = State::Escape;
+                    }
+                    0x20..=0x2f => {
+                        self.osc.clear();
+                        self.state = State::EscapeIntermediate;
+                    }
+                    _ => {
+                        self.osc.clear();
+                        self.state = State::Ground;
+                    }
+                },
+                State::String => match byte {
+                    0x1b => self.state = State::StringEscape,
+                    0x18 | 0x1a => self.state = State::Ground,
+                    _ => {}
+                },
+                State::StringEscape => match byte {
+                    b'\\' => self.state = State::Ground,
+                    0x1b => self.state = State::StringEscape,
+                    _ => self.state = State::String,
+                },
+            }
+        }
+        events
+    }
+
+    fn finish_osc(&mut self, events: &mut Vec<TitleEvent>) {
+        let Some(semi) = self.osc.iter().position(|&b| b == b';') else {
+            self.osc.clear();
+            return;
+        };
+        let selector = &self.osc[..semi];
+        if selector == b"0" || selector == b"2" {
+            let payload = &self.osc[semi + 1..];
+            match std::str::from_utf8(payload) {
+                Ok(title) if !title.is_empty() => events.push(TitleEvent::Set(title.to_owned())),
+                _ => events.push(TitleEvent::Reset),
+            }
+        }
+        self.osc.clear();
     }
 }
 

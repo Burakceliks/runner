@@ -69,11 +69,20 @@ pub struct TerminalSnapshotActivity {
     pub paint_seq: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SnapshotFormat {
+    #[default]
+    Vt,
+    GhosttyBinary,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TerminalSnapshot {
     pub seq: u64,
     #[serde(default)]
     pub activity: Option<TerminalSnapshotActivity>,
+    #[serde(default)]
+    pub format: SnapshotFormat,
     pub cols: u16,
     pub rows: u16,
     pub controller: TerminalController,

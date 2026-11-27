@@ -356,6 +356,7 @@ impl Terminals {
                     stream.assembling = Some(TerminalSnapshot {
                         seq: chunk.seq,
                         activity: None,
+                        format: Default::default(),
                         cols: chunk.cols,
                         rows: chunk.rows,
                         controller: TerminalController::None,

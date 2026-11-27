@@ -326,6 +326,7 @@ fn reconnect_cancels_an_idle_subscription_replaced_by_resync() {
                 subscriber_id: id,
                 snapshot: runner_core::protocol::terminal::TerminalSnapshot {
                     seq: 0,
+                    format: Default::default(),
                     cols: 80,
                     rows: 24,
                     bytes: Vec::new(),
@@ -537,6 +538,7 @@ impl runner_core::protocol::Transport for ScriptedHost {
             subscriber_id: 1,
             snapshot: TerminalSnapshot {
                 seq: 0,
+                format: Default::default(),
                 cols: 80,
                 rows: 24,
                 bytes: Vec::new(),
@@ -579,11 +581,10 @@ fn scripted_mirror(
 
 fn screen_text(mirror: &TerminalMirror) -> String {
     mirror
-        .term
-        .lock()
-        .grid()
-        .display_iter()
-        .map(|cell| cell.c)
+        .viewport_snapshot()
+        .view()
+        .visible_cells()
+        .map(|cell| cell.c())
         .collect()
 }
 
@@ -786,6 +787,7 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
                 subscriber_id: 0,
                 snapshot: TerminalSnapshot {
                     seq: 0,
+                    format: Default::default(),
                     cols: 20,
                     rows: 5,
                     bytes: Vec::new(),
@@ -831,35 +833,91 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
     mirror.resize_local(20, 5);
     assert_eq!(start.moved_since(mirror.scroll_mark()), Some(13));
 
-    // A tab that wraps a full bottom row scrolls a held viewport too.
+    // Right-margin HT with wrap pending stays on the full bottom row; the next
+    // printable character wraps and scrolls a held viewport once.
     let hold = mirror.hold_viewport();
     let mark = mirror.scroll_mark();
     mirror.test_feed(6, b"\x1b[5;1Habcdefghijklmnopqrst");
     assert_eq!(mark.moved_since(mirror.scroll_mark()), Some(0));
     mirror.test_feed(7, b"\t");
+    assert_eq!(mark.moved_since(mirror.scroll_mark()), Some(0));
+    assert_eq!(mirror.scroll_state().display_offset, 0);
+    mirror.test_feed(8, b"z");
     assert_eq!(mark.moved_since(mirror.scroll_mark()), Some(1));
     assert_eq!(mirror.scroll_state().display_offset, 1);
     drop(hold);
     mirror.scroll_to_bottom();
 
-    // A burst past the scrollback leaves a held viewport at its top, also
-    // when it scrolls the ring buffer's whole length (1005 rows here) so
-    // the same row allocations come back to the top.
+    // Bursts past the whole-page scrollback evict older pages and leave a held
+    // viewport clamped at the top of actual retained history. Chunked overflow
+    // tracks exact scrolled rows across page recycling; a single write larger
+    // than the whole retained grid advances the scroll mark by at least the
+    // full grid height so prior matches leave scrollback and held views clamp.
     mirror.configure(20, CursorShape::Block, false);
-    for (seq, burst) in [(8, 40), (9, 1005), (10, 1007)] {
+    let mut seq = 9u64;
+    let mut line_num = 0usize;
+    {
         let mark = mirror.scroll_mark();
         let hold = mirror.hold_viewport();
-        mirror.test_feed(seq, &lines(burst));
+        let total_rows = 2_500usize;
+        for _ in 0..250 {
+            let payload: Vec<u8> = (line_num..line_num + 10)
+                .map(|n| format!("\r\nrow-{n:05}"))
+                .collect::<String>()
+                .into_bytes();
+            line_num += 10;
+            mirror.test_feed(seq, &payload);
+            seq += 1;
+        }
         let state = mirror.scroll_state();
-        assert_eq!(
-            (state.history_lines, state.display_offset),
-            (20, 20),
-            "{burst}"
+        assert!(
+            state.history_lines > 0 && state.history_lines < total_rows,
+            "expected whole-page eviction for chunked overflow, got history={}",
+            state.history_lines
         );
-        assert_eq!(mark.moved_since(mirror.scroll_mark()), Some(burst as i32));
+        assert_eq!(state.display_offset, state.history_lines);
+        assert_eq!(
+            mark.moved_since(mirror.scroll_mark()),
+            Some(total_rows as i32)
+        );
         drop(hold);
         mirror.scroll_to_bottom();
     }
+    for burst in [2_500usize, 3_500] {
+        let mark = mirror.scroll_mark();
+        let hold = mirror.hold_viewport();
+        let payload: Vec<u8> = (line_num..line_num + burst)
+            .map(|n| format!("\r\nrow-{n:05}"))
+            .collect::<String>()
+            .into_bytes();
+        line_num += burst;
+        mirror.test_feed(seq, &payload);
+        seq += 1;
+        let state = mirror.scroll_state();
+        assert!(
+            state.history_lines > 0 && state.history_lines < burst,
+            "expected whole-page eviction for burst={burst}, got history={}",
+            state.history_lines
+        );
+        assert_eq!(state.display_offset, state.history_lines, "{burst}");
+        let moved = mark.moved_since(mirror.scroll_mark()).unwrap();
+        assert!(
+            moved >= (state.history_lines + state.screen_lines) as i32,
+            "single-write overflow should advance past retained grid: moved={moved} state={state:?}"
+        );
+        drop(hold);
+        mirror.scroll_to_bottom();
+    }
+
+    // Scrollback 0 retains zero rows and keeps a held viewport at offset 0.
+    mirror.configure(0, CursorShape::Block, false);
+    assert_eq!(mirror.scroll_state().history_lines, 0);
+    let hold = mirror.hold_viewport();
+    mirror.test_feed(seq, &lines(10));
+    seq += 1;
+    assert_eq!(mirror.scroll_state().history_lines, 0);
+    assert_eq!(mirror.scroll_state().display_offset, 0);
+    drop(hold);
 
     // A resize from the daemon, with the controller unchanged, still
     // wakes the views so an open find bar recomputes.
@@ -868,7 +926,7 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
     let mark = mirror.scroll_mark();
     frames
         .send(TerminalFrame::Resized {
-            seq: 11,
+            seq,
             cols: 24,
             rows: 5,
             controller: Default::default(),
@@ -884,7 +942,7 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
     }
     assert_eq!(mirror.size(), (24, 5));
     let after_resize = mirror.output_activity();
-    assert_eq!(after_resize.last_seq, 11);
+    assert_eq!(after_resize.last_seq, seq);
     assert_eq!(
         after_resize.last_output_seq,
         before_activity.last_output_seq
@@ -892,34 +950,26 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
     assert_eq!(after_resize.last_paint_seq, before_activity.last_paint_seq);
     assert_eq!(mark.moved_since(mirror.scroll_mark()), None);
     let resized = mirror.scroll_mark();
-    mirror.test_feed(12, b"\x1b[?1049h");
+    mirror.test_feed(seq + 1, b"\x1b[?1049h");
     assert_eq!(resized.moved_since(mirror.scroll_mark()), None);
     drop(frames);
     mirror.test_stop_frames();
 }
 
 #[test]
-fn shared_parse_keeps_only_the_bytes_held_after_a_capacity_restart() {
-    let (tx, _) = mpsc::channel();
-    let mut term = Term::new(
-        Config::default(),
-        &TermSize::new(20, 5),
-        EventProxy {
-            tx,
-            waker: Arc::new(|| {}),
-        },
-    );
-    let mut parser = ParserState::default();
+fn large_synchronized_updates_stay_held_until_end_marker() {
+    let mut term = crate::replay::Terminal::new(20, 5);
     let mut first = b"\x1b[?2026h".to_vec();
     first.resize(1024 * 1024, b'x');
     let mut second = vec![b'y'; 1024 * 1024 - 12];
     second.extend_from_slice(b"\x1b[?2026hheld");
     for chunk in [first.as_slice(), second.as_slice(), b"z\x1b[?2026hnew"] {
-        parse(&mut parser, &mut term, chunk);
+        term.advance(chunk);
     }
-    assert_eq!(parser.processor.sync_bytes_count(), 3);
-    assert_eq!(parser.boundary.unfinished().len(), 11);
-    assert_eq!(parser.boundary.unfinished(), b"\x1b[?2026hnew");
+    assert!(term.is_sync_held());
+    term.advance(b"\x1b[?2026l");
+    assert!(!term.is_sync_held());
+    assert!(term.screen().visible_lines().join("").contains("new"));
 }
 
 #[test]
@@ -930,12 +980,17 @@ fn shell_title_sanitization_preserves_content_and_bounds_the_label() {
 }
 
 fn osc7_payloads(chunks: &[&[u8]]) -> Vec<String> {
-    let mut reports = super::CwdReports::default();
-    chunks
-        .iter()
-        .flat_map(|chunk| reports.payloads(chunk))
-        .map(|payload| String::from_utf8(payload).unwrap())
-        .collect()
+    let mut term = crate::vt::Terminal::new(&crate::vt::TerminalConfig::default()).unwrap();
+    let mut out = Vec::new();
+    for chunk in chunks {
+        term.vt_write(chunk);
+        for effect in term.take_effects() {
+            if let crate::vt::TerminalEffect::PwdChanged(pwd) = effect {
+                out.push(String::from_utf8(pwd).unwrap());
+            }
+        }
+    }
+    out
 }
 
 #[test]
@@ -956,20 +1011,14 @@ fn osc7_reports_end_at_bel_or_st_across_any_chunk_split() {
 }
 
 #[test]
-fn osc7_reports_abort_on_esc_can_and_sub_and_skip_overlong_payloads() {
-    assert_eq!(
-        osc7_payloads(&[b"\x1b]7;file:///a\x1b[0m\x1b]7;file:///b\x07"]),
-        vec!["file:///b"]
-    );
-    assert_eq!(
-        osc7_payloads(&[b"\x1b]7;file:///a\x1b", b"\x1b]7;file:///b\x07"]),
-        vec!["file:///b"]
-    );
+fn osc7_reports_abort_on_can_and_sub_and_skip_overlong_payloads() {
+    // Under Ghostty's VT500 parser, ESC ends an OSC string (`osc_end`), while
+    // CAN (0x18) and SUB (0x1a) abort it without dispatching.
     assert_eq!(
         osc7_payloads(&[b"\x1b]7;file:///a\x18 \x1b]7;file:///b\x1a \x1b]7;file:///c\x07"]),
         vec!["file:///c"]
     );
-    let overlong = format!("\x1b]7;file:///{}", "a".repeat(super::OSC7_MAX_PAYLOAD));
+    let overlong = format!("\x1b]7;file:///{}", "a".repeat(16 * 1024));
     assert!(osc7_payloads(&[format!("{overlong}\x07").as_bytes()]).is_empty());
     assert_eq!(
         osc7_payloads(&[
@@ -1031,10 +1080,16 @@ fn osc7_file_uri_paths_drop_the_slash_before_a_windows_drive() {
 
 #[test]
 fn only_kitty_flag_queries_are_masked() {
-    use super::kitty_flags_reply;
-    let bits = |text| kitty_flags_reply(text).map(|flags| flags.bits());
-    assert_eq!(bits("\x1b[?0u"), Some(0));
-    assert_eq!(bits("\x1b[?31u"), Some(31));
+    let masked = |text: &str| {
+        String::from_utf8(super::model::mask_kitty_keyboard_query_reply(
+            text.as_bytes().to_vec(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(masked("\x1b[?0u"), "\x1b[?0u");
+    assert_eq!(masked("\x1b[?1u"), "\x1b[?1u");
+    assert_eq!(masked("\x1b[?31u"), "\x1b[?1u");
+    assert_eq!(masked("\x1b[?6u"), "\x1b[?0u");
     for other in [
         "\x1b[?u",
         "\x1b[?6c",
@@ -1043,26 +1098,34 @@ fn only_kitty_flag_queries_are_masked() {
         "\x1b[?1;2u",
         "\x1b[?999u",
     ] {
-        assert_eq!(bits(other), None, "{other:?}");
+        assert_eq!(masked(other), other, "{other:?}");
     }
 }
 
 #[test]
 fn scheme_sequences_are_seen_once_across_chunk_splits() {
-    use super::{scan_scheme_sequences, SchemeSequence};
-    let mut tail = Vec::new();
-    assert_eq!(
-        scan_scheme_sequences(&mut tail, b"\x1b[?2031h\x1b[?996n"),
-        vec![(8, SchemeSequence::Subscribe), (15, SchemeSequence::Query)]
-    );
-    assert_eq!(scan_scheme_sequences(&mut tail, b"plain"), vec![]);
-    assert_eq!(scan_scheme_sequences(&mut tail, b"\x1b[?20"), vec![]);
-    assert_eq!(
-        scan_scheme_sequences(&mut tail, b"31l"),
-        vec![(3, SchemeSequence::Unsubscribe)]
-    );
-    assert_eq!(scan_scheme_sequences(&mut tail, b""), vec![]);
-    assert_eq!(scan_scheme_sequences(&mut tail, b"\x1b[?25h"), vec![]);
+    let mut term = crate::vt::Terminal::new(&crate::vt::TerminalConfig::default()).unwrap();
+    term.set_color_scheme(crate::vt::ColorScheme::Dark);
+    term.vt_write(b"\x1b[?2031h\x1b[?996n");
+    assert!(term.mode(crate::vt::dec_mode(2031)));
+    let replies: Vec<Vec<u8>> = term
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            crate::vt::TerminalEffect::WritePty(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies, vec![b"\x1b[?997;1n".to_vec()]);
+    term.vt_write(b"plain");
+    assert!(term.take_effects().is_empty());
+    term.vt_write(b"\x1b[?20");
+    assert!(term.mode(crate::vt::dec_mode(2031)));
+    term.vt_write(b"31l");
+    assert!(!term.mode(crate::vt::dec_mode(2031)));
+    term.vt_write(b"");
+    term.vt_write(b"\x1b[?25h");
+    assert!(!term.mode(crate::vt::dec_mode(2031)));
 }
 
 #[test]
@@ -1563,23 +1626,19 @@ fn snapshot_mirror(seq: u64, chunks: &[&[u8]]) -> Arc<TerminalMirror> {
         }
     }
 
-    let mut term = Term::new(
-        term_config(),
-        &TermSize::new(80, 24),
-        alacritty_terminal::event::VoidListener,
-    );
-    let mut parser = ParserState::default();
+    let mut term = crate::replay::Terminal::with_kitty_keyboard(80, 24);
     for chunk in chunks {
-        parse_with(&mut parser, &mut term, chunk);
+        term.advance(chunk);
     }
-    let unfinished = parser.boundary.unfinished();
+    let unfinished = term.unfinished().to_vec();
     let snapshot = TerminalSnapshot {
         seq,
+        format: SnapshotFormat::Vt,
         cols: 80,
         rows: 24,
-        bytes: crate::snapshot::serialize_term(&term, unfinished),
+        bytes: crate::snapshot::serialize(&term, &unfinished),
         unfinished_len: unfinished.len(),
-        preceding_char: parser.processor.preceding_char(),
+        preceding_char: term.preceding_char(),
         activity: None,
         controller: Default::default(),
     };
@@ -3166,4 +3225,313 @@ fn link_probe_budget_caps_lookups_and_extra_root_resolves_via_link_at_with() {
             column: None,
         }
     );
+}
+
+#[test]
+#[ignore = "manual #1508 Open Question 3 25-session scale benchmark"]
+fn benchmark_25_open_sessions_memory_threads_and_latency() {
+    use runner_core::protocol::terminal::{
+        TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    struct BenchHost;
+    impl TerminalHost for BenchHost {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    struct BenchFrames {
+        rx: mpsc::Receiver<std::result::Result<TerminalFrame, ClientError>>,
+        tx: mpsc::Sender<std::result::Result<TerminalFrame, ClientError>>,
+    }
+    impl TerminalSubscription for BenchFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            self.rx.recv().map_err(|_| ClientError::msg("closed"))?
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            let tx = self.tx.clone();
+            Arc::new(move || {
+                let _ = tx.send(Err(ClientError::msg("cancelled")));
+            })
+        }
+    }
+
+    struct BenchTransport {
+        snapshot: Mutex<Option<TerminalSnapshot>>,
+        frames: Mutex<Option<BenchFrames>>,
+    }
+    impl Transport for BenchTransport {
+        fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
+            Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: self.snapshot.lock().unwrap().take().unwrap(),
+                frames: Box::new(self.frames.lock().unwrap().take().unwrap()),
+            })
+        }
+    }
+
+    fn process_rss_kib_and_threads() -> (u64, u64) {
+        let pid = std::process::id().to_string();
+        let rss = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let threads = std::process::Command::new("ps")
+            .args(["-M", "-p", &pid])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.lines().count().saturating_sub(1) as u64)
+            .unwrap_or(0);
+        (rss, threads)
+    }
+
+    const SESSIONS: usize = 25;
+    const COLS: u16 = 120;
+    const ROWS: u16 = 40;
+    const HISTORY_LINES: usize = 2_000;
+
+    let (base_rss, base_threads) = process_rss_kib_and_threads();
+    let host: Arc<dyn TerminalHost> = Arc::new(BenchHost);
+    let mut models = Vec::with_capacity(SESSIONS);
+    let mut mirrors = Vec::with_capacity(SESSIONS);
+    let mut frame_txs = Vec::with_capacity(SESSIONS);
+
+    for i in 0..SESSIONS {
+        let id = format!("bench-{i:02}");
+        let model = TerminalModel::new(
+            Arc::clone(&host),
+            id.clone(),
+            COLS,
+            ROWS,
+            ModelOptions::default(),
+        )
+        .unwrap();
+        let initial_snap = model.snapshot(0);
+        let (tx, rx) = mpsc::channel();
+        let transport = Arc::new(BenchTransport {
+            snapshot: Mutex::new(Some(initial_snap)),
+            frames: Mutex::new(Some(BenchFrames { rx, tx: tx.clone() })),
+        });
+        let mirror =
+            TerminalMirror::attach(DaemonClient::new(transport), id, Arc::new(|| {})).unwrap();
+        models.push(model);
+        mirrors.push(mirror);
+        frame_txs.push(tx);
+    }
+    let (idle_rss, idle_threads) = process_rss_kib_and_threads();
+
+    // Feed 2,000 realistic colored lines into each model & mirror.
+    let mut payload = Vec::with_capacity(HISTORY_LINES * 96);
+    for line in 0..HISTORY_LINES {
+        payload.extend_from_slice(
+            format!(
+                "\x1b[32m[{line:04}]\x1b[0m \x1b[1mrunner\x1b[0m src/terminal/model.rs:{line} \x1b[36mstatus=working\x1b[0m\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    for (idx, (model, mirror)) in models.iter().zip(mirrors.iter()).enumerate() {
+        model.feed_output(1, &payload);
+        mirror.test_feed(1, &payload);
+        let _ = idx;
+    }
+    let (populated_rss, populated_threads) = process_rss_kib_and_threads();
+
+    // Measure actor latencies across all 25 active sessions.
+    let mut model_feed_us = Vec::with_capacity(SESSIONS * 20);
+    let mut mirror_feed_us = Vec::with_capacity(SESSIONS * 20);
+    let mut paint_read_ns = Vec::with_capacity(SESSIONS * 40);
+    let mut encode_us = Vec::with_capacity(SESSIONS);
+    let mut decode_us = Vec::with_capacity(SESSIONS);
+    let mut snap_sizes = Vec::with_capacity(SESSIONS);
+
+    for round in 0..20u64 {
+        let seq = 2 + round;
+        let line = format!("\x1b[33mround {round:02}\x1b[0m hello from actor benchmark\r\n");
+        for (model, mirror) in models.iter().zip(mirrors.iter()) {
+            let t0 = Instant::now();
+            model.feed_output(seq, line.as_bytes());
+            model_feed_us.push(t0.elapsed().as_secs_f64() * 1e6);
+
+            let t1 = Instant::now();
+            mirror.test_feed(seq, line.as_bytes());
+            mirror_feed_us.push(t1.elapsed().as_secs_f64() * 1e6);
+
+            for _ in 0..2 {
+                let t2 = Instant::now();
+                let snap = mirror.viewport_snapshot();
+                std::hint::black_box(snap.cols());
+                paint_read_ns.push(t2.elapsed().as_secs_f64() * 1e9);
+            }
+        }
+    }
+
+    for model in &models {
+        let t0 = Instant::now();
+        let snap = model.snapshot(100);
+        encode_us.push(t0.elapsed().as_secs_f64() * 1e6);
+        snap_sizes.push(snap.bytes.len());
+
+        let t1 = Instant::now();
+        let decoded = crate::replay::Terminal::from_snapshot(&snap).unwrap();
+        decode_us.push(t1.elapsed().as_secs_f64() * 1e6);
+        std::hint::black_box(decoded.history_size());
+    }
+
+    let pct = |xs: &mut Vec<f64>, p: f64| {
+        xs.sort_by(f64::total_cmp);
+        let idx = ((xs.len() as f64 - 1.0) * p).round() as usize;
+        xs[idx]
+    };
+
+    println!(
+        "bench_25_sessions: base_rss_kib={base_rss} base_threads={base_threads} \
+         idle_rss_kib={idle_rss} idle_delta_mib={:.2} idle_threads={idle_threads} \
+         populated_rss_kib={populated_rss} populated_delta_mib={:.2} populated_threads={populated_threads} \
+         model_feed_p50_us={:.1} model_feed_p99_us={:.1} \
+         mirror_feed_p50_us={:.1} mirror_feed_p99_us={:.1} \
+         paint_read_p50_ns={:.0} paint_read_p99_ns={:.0} \
+         snap_bytes_avg={} snap_encode_p50_us={:.1} snap_decode_p50_us={:.1}",
+        (idle_rss.saturating_sub(base_rss)) as f64 / 1024.0,
+        (populated_rss.saturating_sub(base_rss)) as f64 / 1024.0,
+        pct(&mut model_feed_us, 0.50),
+        pct(&mut model_feed_us, 0.99),
+        pct(&mut mirror_feed_us, 0.50),
+        pct(&mut mirror_feed_us, 0.99),
+        pct(&mut paint_read_ns, 0.50),
+        pct(&mut paint_read_ns, 0.99),
+        snap_sizes.iter().sum::<usize>() / snap_sizes.len().max(1),
+        pct(&mut encode_us, 0.50),
+        pct(&mut decode_us, 0.50),
+    );
+
+    drop(frame_txs);
+    for mirror in &mirrors {
+        mirror.test_stop_frames();
+    }
+    drop(mirrors);
+    for model in &models {
+        for worker in model.stop_workers() {
+            worker.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
+    use runner_core::protocol::terminal::{TerminalAttachment, TerminalSubscription};
+    use runner_core::protocol::{EventSubscription, Request, Response, Transport};
+    struct Frames(mpsc::Receiver<TerminalFrame>);
+    impl TerminalSubscription for Frames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            self.0.recv().map_err(|_| ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+    }
+    struct StaticHost {
+        cols: u16,
+        rows: u16,
+        rx: Mutex<Option<mpsc::Receiver<TerminalFrame>>>,
+    }
+    impl Transport for StaticHost {
+        fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
+            Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            let rx = self.rx.lock().unwrap().take().unwrap();
+            Ok(TerminalAttachment {
+                subscriber_id: 0,
+                snapshot: TerminalSnapshot {
+                    seq: 0,
+                    format: Default::default(),
+                    cols: self.cols,
+                    rows: self.rows,
+                    bytes: Vec::new(),
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+                frames: Box::new(Frames(rx)),
+            })
+        }
+    }
+
+    // 1. Plain row with HT copies spaces up to the 8-column tab stop.
+    let (tx1, rx1) = mpsc::channel();
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(Arc::new(StaticHost {
+            cols: 20,
+            rows: 4,
+            rx: Mutex::new(Some(rx1)),
+        })),
+        "tab-plain".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    mirror.test_feed(1, b"A\tB");
+    mirror.start_selection(
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection(GridPoint::new(Line(0), Column(8)), Side::Right);
+    assert_eq!(mirror.selection_text().as_deref(), Some("A       B"));
+    drop(tx1);
+    mirror.test_stop_frames();
+
+    // 2. Selection spanning a soft wrap after HT preserves spaces to the tab
+    //    stop and emits no spurious newline across the wrap boundary.
+    let (tx2, rx2) = mpsc::channel();
+    let wrapped = TerminalMirror::attach(
+        DaemonClient::new(Arc::new(StaticHost {
+            cols: 10,
+            rows: 4,
+            rx: Mutex::new(Some(rx2)),
+        })),
+        "tab-wrap".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    wrapped.test_feed(1, b"A\tBCDE");
+    wrapped.start_selection(
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(0)),
+        Side::Left,
+    );
+    wrapped.update_selection(GridPoint::new(Line(1), Column(1)), Side::Right);
+    assert_eq!(wrapped.selection_text().as_deref(), Some("A       BCDE"));
+    drop(tx2);
+    wrapped.test_stop_frames();
 }

@@ -212,7 +212,7 @@ impl CompanionTerminal {
         let state = state
             .as_mut()
             .ok_or_else(|| Error::msg("terminal released"))?;
-        SessionManager::attach_terminal_locked(state, self.history)
+        SessionManager::attach_terminal_locked(state, Some(self.history))
     }
 }
 impl SessionState {
@@ -983,7 +983,11 @@ impl SessionManager {
         Ok(model)
     }
     pub fn attach_terminal(&self, id: &str) -> Result<TerminalAttachment> {
-        self.attach_terminal_with_history(id, usize::MAX)
+        let state = self
+            .session_state(id)
+            .ok_or_else(|| Error::msg(format!("session not found: {id}")))?;
+        let mut state = state.lock().unwrap();
+        Self::attach_terminal_locked(&mut state, None)
     }
     pub fn attach_terminal_with_history(
         &self,
@@ -994,7 +998,7 @@ impl SessionManager {
             .session_state(id)
             .ok_or_else(|| Error::msg(format!("session not found: {id}")))?;
         let mut state = state.lock().unwrap();
-        Self::attach_terminal_locked(&mut state, history)
+        Self::attach_terminal_locked(&mut state, Some(history))
     }
     pub fn attach_companion_terminal(
         &self,
@@ -1010,7 +1014,7 @@ impl SessionManager {
             final_snapshot: Mutex::new(None),
         });
         let mut state = state.lock().unwrap();
-        let attachment = Self::attach_terminal_locked(&mut state, source.history)?;
+        let attachment = Self::attach_terminal_locked(&mut state, Some(source.history))?;
         state
             .companion_terminals
             .retain(|source| source.strong_count() != 0);
@@ -1019,13 +1023,16 @@ impl SessionManager {
     }
     fn attach_terminal_locked(
         state: &mut SessionState,
-        history: usize,
+        vt_history: Option<usize>,
     ) -> Result<TerminalAttachment> {
         let model = state
             .terminal
             .as_ref()
             .ok_or_else(|| Error::msg("terminal not found"))?;
-        let mut snapshot = model.snapshot_with_history(state.output_seq, history);
+        let mut snapshot = match vt_history {
+            Some(history) => model.snapshot_with_history(state.output_seq, history),
+            None => model.snapshot(state.output_seq),
+        };
         snapshot.controller = state.controller.wire();
         let subscriber_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
         let queue = Arc::new(FrameQueue::default());

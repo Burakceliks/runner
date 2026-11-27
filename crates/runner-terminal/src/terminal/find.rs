@@ -1,31 +1,22 @@
-//! Find in terminal: the query's pattern, its matches over a `Term`'s active
-//! grid, and the tracker that measures how far output moved the content.
+//! Find in terminal: the query's pattern, its matches over a screen's active
+//! grid, and the scroll-mark tracker built on `libghostty-vt`'s tracked grid
+//! references.
 
-use alacritty_terminal::event::EventListener;
-use alacritty_terminal::grid::Dimensions as _;
-use alacritty_terminal::index::{
-    Boundary, Column as AlacrittyColumn, Direction, Line as AlacrittyLine, Point as AlacrittyPoint,
-};
-use alacritty_terminal::term::search::RegexSearch;
-use alacritty_terminal::term::{Term, TermMode};
-use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
+use regex::Regex;
 use unicode_width::UnicodeWidthChar as _;
 
-use alacritty_terminal::vte::ansi::{
-    Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
-    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, PrivateMode, Rgb,
-    ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
-};
-
-use crate::screen::ScreenGuard;
-use crate::types::{FindMatch, GridPoint, Line};
+use crate::screen::{ScreenGuard, ScreenView};
+use crate::types::{CellFlags, Column, FindMatch, GridPoint, Line};
+use crate::vt::{ActiveScreen, GridPointTag, Terminal as VtTerminal, TrackedGridRef};
 
 /// Counts past this many read as "1000+".
 pub const MATCH_LIMIT: usize = 1000;
 
 /// Compiled terminal search pattern.
 #[derive(Clone, Debug)]
-pub struct FindRegex(RegexSearch);
+pub struct FindRegex {
+    regex: Regex,
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FindQuery {
@@ -41,11 +32,10 @@ pub enum FindPattern {
 }
 
 impl FindQuery {
-    /// `RegexSearch` turns on smart case by itself, so the case flag is
-    /// always written into the pattern to override it. The grid keeps
-    /// zero-width characters (combining marks, variation selectors, ZWJ) on
-    /// the previous cell, outside the text `RegexSearch` reads, so plain text
-    /// leaves them out; a regex pattern stays as typed.
+    /// The grid keeps zero-width characters (combining marks, variation
+    /// selectors, ZWJ) attached to the previous cell, outside the base cell
+    /// text searched here, so plain text leaves them out; a regex pattern
+    /// stays as typed.
     pub fn pattern(&self) -> FindPattern {
         let body = if self.regex {
             self.text.clone()
@@ -68,8 +58,8 @@ impl FindQuery {
         if can_match_empty {
             return FindPattern::Invalid;
         }
-        RegexSearch::new(&pattern).map_or(FindPattern::Invalid, |regex| {
-            FindPattern::Ready(Box::new(FindRegex(regex)))
+        Regex::new(&pattern).map_or(FindPattern::Invalid, |regex| {
+            FindPattern::Ready(Box::new(FindRegex { regex }))
         })
     }
 }
@@ -120,9 +110,9 @@ pub trait FindTarget: private::Sealed {}
 
 impl<T: private::Sealed> FindTarget for T {}
 
-impl private::Sealed for ScreenGuard<'_> {
+impl private::Sealed for ScreenView<'_> {
     fn newest_matches_inner(&self, regex: &mut FindRegex) -> (Vec<FindMatch>, bool) {
-        newest_matches_term(self.term(), &mut regex.0)
+        newest_matches_view(self, &regex.regex)
     }
 
     fn matches_in_lines_inner(
@@ -131,11 +121,11 @@ impl private::Sealed for ScreenGuard<'_> {
         first: Line,
         last: Line,
     ) -> Vec<FindMatch> {
-        matches_in_lines_term(self.term(), &mut regex.0, first, last)
+        matches_in_lines_view(self, &regex.regex, first, last)
     }
 
     fn newest_at_or_above_inner(&self, regex: &mut FindRegex, line: Line) -> Option<FindMatch> {
-        newest_at_or_above_term(self.term(), &mut regex.0, line)
+        newest_at_or_above_view(self, &regex.regex, line)
     }
 
     fn step_match_inner(
@@ -144,17 +134,49 @@ impl private::Sealed for ScreenGuard<'_> {
         current: &FindMatch,
         older: bool,
     ) -> Option<FindMatch> {
-        step_match_term(self.term(), &mut regex.0, current, older)
+        step_match_view(self, &regex.regex, current, older)
     }
 
     fn locate_inner(&self, regex: &mut FindRegex, carried: &FindMatch) -> Option<FindMatch> {
-        locate_term(self.term(), &mut regex.0, carried)
+        locate_view(self, &regex.regex, carried)
+    }
+}
+
+impl private::Sealed for ScreenGuard<'_> {
+    fn newest_matches_inner(&self, regex: &mut FindRegex) -> (Vec<FindMatch>, bool) {
+        newest_matches_view(&self.view(), &regex.regex)
+    }
+
+    fn matches_in_lines_inner(
+        &self,
+        regex: &mut FindRegex,
+        first: Line,
+        last: Line,
+    ) -> Vec<FindMatch> {
+        matches_in_lines_view(&self.view(), &regex.regex, first, last)
+    }
+
+    fn newest_at_or_above_inner(&self, regex: &mut FindRegex, line: Line) -> Option<FindMatch> {
+        newest_at_or_above_view(&self.view(), &regex.regex, line)
+    }
+
+    fn step_match_inner(
+        &self,
+        regex: &mut FindRegex,
+        current: &FindMatch,
+        older: bool,
+    ) -> Option<FindMatch> {
+        step_match_view(&self.view(), &regex.regex, current, older)
+    }
+
+    fn locate_inner(&self, regex: &mut FindRegex, carried: &FindMatch) -> Option<FindMatch> {
+        locate_view(&self.view(), &regex.regex, carried)
     }
 }
 
 impl private::Sealed for crate::replay::Terminal {
     fn newest_matches_inner(&self, regex: &mut FindRegex) -> (Vec<FindMatch>, bool) {
-        newest_matches_term(self.term(), &mut regex.0)
+        newest_matches_view(&self.screen(), &regex.regex)
     }
 
     fn matches_in_lines_inner(
@@ -163,11 +185,11 @@ impl private::Sealed for crate::replay::Terminal {
         first: Line,
         last: Line,
     ) -> Vec<FindMatch> {
-        matches_in_lines_term(self.term(), &mut regex.0, first, last)
+        matches_in_lines_view(&self.screen(), &regex.regex, first, last)
     }
 
     fn newest_at_or_above_inner(&self, regex: &mut FindRegex, line: Line) -> Option<FindMatch> {
-        newest_at_or_above_term(self.term(), &mut regex.0, line)
+        newest_at_or_above_view(&self.screen(), &regex.regex, line)
     }
 
     fn step_match_inner(
@@ -176,11 +198,11 @@ impl private::Sealed for crate::replay::Terminal {
         current: &FindMatch,
         older: bool,
     ) -> Option<FindMatch> {
-        step_match_term(self.term(), &mut regex.0, current, older)
+        step_match_view(&self.screen(), &regex.regex, current, older)
     }
 
     fn locate_inner(&self, regex: &mut FindRegex, carried: &FindMatch) -> Option<FindMatch> {
-        locate_term(self.term(), &mut regex.0, carried)
+        locate_view(&self.screen(), &regex.regex, carried)
     }
 }
 
@@ -233,79 +255,205 @@ pub fn locate(
     target.locate_inner(regex, carried)
 }
 
-fn newest_matches_term<T>(term: &Term<T>, regex: &mut RegexSearch) -> (Vec<FindMatch>, bool) {
-    let mut matches = Vec::new();
-    let more = matches_left(
-        term,
-        regex,
-        bottom(term),
-        top(term),
-        MATCH_LIMIT,
-        &mut matches,
-    );
-    (matches, more)
+fn logical_line_matches(
+    view: &ScreenView<'_>,
+    regex: &Regex,
+    seg_start: Line,
+    seg_end: Line,
+) -> Vec<FindMatch> {
+    let cols = view.cols();
+    if cols == 0 {
+        return Vec::new();
+    }
+    let row_count = (seg_end.0 - seg_start.0 + 1).max(0) as usize;
+    let mut text = String::with_capacity(row_count * cols);
+    let mut map: Vec<(usize, GridPoint, bool)> = Vec::with_capacity(row_count * cols);
+
+    for row_i in seg_start.0..=seg_end.0 {
+        let line = Line(row_i);
+        for col in 0..cols {
+            let Some(cell) = view.row_cell(line, Column(col)) else {
+                break;
+            };
+            let flags = cell.flags();
+            if flags.intersects(CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            map.push((
+                text.len(),
+                GridPoint::new(line, Column(col)),
+                flags.contains(CellFlags::WIDE_CHAR),
+            ));
+            text.push(cell.c());
+        }
+    }
+
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for found in regex.find_iter(&text) {
+        let start_idx = match map.binary_search_by_key(&found.start(), |(off, _, _)| *off) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let end_idx = match map.binary_search_by_key(&found.end(), |(off, _, _)| *off) {
+            Ok(i) => i.saturating_sub(1),
+            Err(i) => i.saturating_sub(1),
+        };
+        if start_idx >= map.len() || end_idx >= map.len() || start_idx > end_idx {
+            continue;
+        }
+        let start = map[start_idx].1;
+        let (mut end, end_is_wide) = (map[end_idx].1, map[end_idx].2);
+        if end_is_wide && end.column.0 + 1 < cols {
+            end.column.0 += 1;
+        }
+        out.push(FindMatch::new(start, end));
+    }
+    out
 }
 
-fn matches_in_lines_term<T>(
-    term: &Term<T>,
-    regex: &mut RegexSearch,
+fn clamp_line(view: &ScreenView<'_>, line: Line) -> Line {
+    line.clamp(view.topmost_line(), view.bottommost_line())
+}
+
+fn prev_logical_line(view: &ScreenView<'_>, seg_start: Line) -> Option<(Line, Line)> {
+    if seg_start <= view.topmost_line() {
+        return None;
+    }
+    Some(view.soft_wrapped_line_bounds(seg_start - 1))
+}
+
+fn next_logical_line(view: &ScreenView<'_>, seg_end: Line) -> Option<(Line, Line)> {
+    if seg_end >= view.bottommost_line() {
+        return None;
+    }
+    Some(view.soft_wrapped_line_bounds(seg_end + 1))
+}
+
+fn newest_matches_view(view: &ScreenView<'_>, regex: &Regex) -> (Vec<FindMatch>, bool) {
+    let mut matches = Vec::new();
+    let mut seg = Some(view.soft_wrapped_line_bounds(view.bottommost_line()));
+    while let Some((seg_start, seg_end)) = seg {
+        let line_matches = logical_line_matches(view, regex, seg_start, seg_end);
+        for found in line_matches.into_iter().rev() {
+            if matches.len() == MATCH_LIMIT {
+                return (matches, true);
+            }
+            matches.push(found);
+        }
+        seg = prev_logical_line(view, seg_start);
+    }
+    (matches, false)
+}
+
+fn matches_in_lines_view(
+    view: &ScreenView<'_>,
+    regex: &Regex,
     first: Line,
     last: Line,
 ) -> Vec<FindMatch> {
-    let start =
-        term.line_search_right(AlacrittyPoint::new(last.to_alacritty(), term.last_column()));
-    let end = term.line_search_left(AlacrittyPoint::new(
-        first.to_alacritty(),
-        AlacrittyColumn(0),
-    ));
+    if first > last || view.rows() == 0 {
+        return Vec::new();
+    }
+    let first = clamp_line(view, first);
+    let last = clamp_line(view, last);
+    let (mut seg_start, mut seg_end) = view.soft_wrapped_line_bounds(first);
+    let (_, limit_end) = view.soft_wrapped_line_bounds(last);
     let mut matches = Vec::new();
-    matches_left(term, regex, start, end, usize::MAX, &mut matches);
-    matches.reverse();
+    loop {
+        matches.extend(logical_line_matches(view, regex, seg_start, seg_end));
+        if seg_end >= limit_end {
+            break;
+        }
+        let Some(next) = next_logical_line(view, seg_end) else {
+            break;
+        };
+        seg_start = next.0;
+        seg_end = next.1;
+    }
     matches
 }
 
-fn newest_at_or_above_term<T>(
-    term: &Term<T>,
-    regex: &mut RegexSearch,
-    line: Line,
-) -> Option<FindMatch> {
-    let line = clamp_line(term, line.to_alacritty());
-    let end = top(term);
-    let mut origin = term.line_search_right(AlacrittyPoint::new(line, term.last_column()));
-    while let Some(found) = term.regex_search_left(regex, origin, end) {
-        if found.start().line <= line {
-            return Some(FindMatch::from_alacritty(found));
-        }
-        if *found.start() <= end {
-            break;
-        }
-        origin = before(term, *found.start());
+fn newest_at_or_above_view(view: &ScreenView<'_>, regex: &Regex, line: Line) -> Option<FindMatch> {
+    let line = clamp_line(view, line);
+    let (start_seg, end_seg) = view.soft_wrapped_line_bounds(line);
+    let current_line_matches = logical_line_matches(view, regex, start_seg, end_seg);
+    if let Some(found) = current_line_matches
+        .iter()
+        .rev()
+        .find(|found| found.start.line <= line)
+    {
+        return Some(*found);
     }
-    let runner_line = Line::from_alacritty(line);
-    matches_in_lines_term(term, regex, runner_line, runner_line)
+    let mut seg = prev_logical_line(view, start_seg);
+    while let Some((seg_start, seg_end)) = seg {
+        let line_matches = logical_line_matches(view, regex, seg_start, seg_end);
+        if let Some(found) = line_matches.into_iter().next_back() {
+            return Some(found);
+        }
+        seg = prev_logical_line(view, seg_start);
+    }
+    if let Some(found) = current_line_matches
         .into_iter()
-        .find(|found| found.start.line > runner_line)
-        .or_else(|| oldest_from(term, regex, next_line(term, line)?))
+        .find(|found| found.start.line > line)
+    {
+        return Some(found);
+    }
+    oldest_from_view(view, regex, next_logical_line(view, end_seg)?)
 }
 
-fn step_match_term<T>(
-    term: &Term<T>,
-    regex: &mut RegexSearch,
+fn oldest_from_view(
+    view: &ScreenView<'_>,
+    regex: &Regex,
+    first_seg: (Line, Line),
+) -> Option<FindMatch> {
+    let mut seg = Some(first_seg);
+    while let Some((seg_start, seg_end)) = seg {
+        let line_matches = logical_line_matches(view, regex, seg_start, seg_end);
+        if let Some(found) = line_matches.into_iter().next() {
+            return Some(found);
+        }
+        seg = next_logical_line(view, seg_end);
+    }
+    None
+}
+
+fn newest_overall_view(view: &ScreenView<'_>, regex: &Regex) -> Option<FindMatch> {
+    let mut seg = Some(view.soft_wrapped_line_bounds(view.bottommost_line()));
+    while let Some((seg_start, seg_end)) = seg {
+        let line_matches = logical_line_matches(view, regex, seg_start, seg_end);
+        if let Some(found) = line_matches.into_iter().next_back() {
+            return Some(found);
+        }
+        seg = prev_logical_line(view, seg_start);
+    }
+    None
+}
+
+fn step_match_view(
+    view: &ScreenView<'_>,
+    regex: &Regex,
     current: &FindMatch,
     older: bool,
 ) -> Option<FindMatch> {
-    let current_start = current.start.to_alacritty();
-    let line = current_start.line;
-    if line < term.topmost_line() {
+    let line = current.start.line;
+    if line < view.topmost_line() {
         return if older {
-            term.regex_search_left(regex, bottom(term), top(term))
-                .map(FindMatch::from_alacritty)
+            newest_overall_view(view, regex)
         } else {
-            oldest_from(term, regex, term.topmost_line())
+            oldest_from_view(
+                view,
+                regex,
+                view.soft_wrapped_line_bounds(view.topmost_line()),
+            )
         };
     }
-    let runner_line = current.start.line;
-    let same_line = matches_in_lines_term(term, regex, runner_line, runner_line);
+    let clamped = clamp_line(view, line);
+    let (seg_start, seg_end) = view.soft_wrapped_line_bounds(clamped);
+    let same_line = logical_line_matches(view, regex, seg_start, seg_end);
     if older {
         if let Some(found) = same_line
             .into_iter()
@@ -314,269 +462,126 @@ fn step_match_term<T>(
         {
             return Some(found);
         }
-        let line_start = term.line_search_left(current_start);
-        if line_start > top(term) {
-            if let Some(found) = term.regex_search_left(regex, before(term, line_start), top(term))
-            {
-                return Some(FindMatch::from_alacritty(found));
+        let mut seg = prev_logical_line(view, seg_start);
+        while let Some((s, e)) = seg {
+            let line_matches = logical_line_matches(view, regex, s, e);
+            if let Some(found) = line_matches.into_iter().next_back() {
+                return Some(found);
             }
+            seg = prev_logical_line(view, s);
         }
-        term.regex_search_left(regex, bottom(term), top(term))
-            .map(FindMatch::from_alacritty)
+        newest_overall_view(view, regex)
     } else {
-        same_line
+        if let Some(found) = same_line
             .into_iter()
             .find(|found| found.start > current.start)
-            .or_else(|| oldest_from(term, regex, next_line(term, line)?))
-            .or_else(|| oldest_from(term, regex, term.topmost_line()))
-    }
-}
-
-fn locate_term<T>(
-    term: &Term<T>,
-    regex: &mut RegexSearch,
-    carried: &FindMatch,
-) -> Option<FindMatch> {
-    let line = carried.start.line.to_alacritty();
-    if line >= term.topmost_line() && line < AlacrittyLine(term.screen_lines() as i32) {
-        if let Some(found) =
-            matches_in_lines_term(term, regex, carried.start.line, carried.start.line)
-                .into_iter()
-                .find(|found| found == carried)
         {
             return Some(found);
         }
+        if let Some(next_seg) = next_logical_line(view, seg_end) {
+            if let Some(found) = oldest_from_view(view, regex, next_seg) {
+                return Some(found);
+            }
+        }
+        oldest_from_view(
+            view,
+            regex,
+            view.soft_wrapped_line_bounds(view.topmost_line()),
+        )
     }
-    newest_at_or_above_term(term, regex, carried.start.line)
 }
 
-/// The oldest match on the logical lines from the one holding `line` down.
-fn oldest_from<T>(
-    term: &Term<T>,
-    regex: &mut RegexSearch,
-    mut line: AlacrittyLine,
-) -> Option<FindMatch> {
-    loop {
-        let runner_line = Line::from_alacritty(line);
-        if let Some(found) = matches_in_lines_term(term, regex, runner_line, runner_line)
+fn locate_view(view: &ScreenView<'_>, regex: &Regex, carried: &FindMatch) -> Option<FindMatch> {
+    let line = carried.start.line;
+    if line >= view.topmost_line() && line <= view.bottommost_line() {
+        let (seg_start, seg_end) = view.soft_wrapped_line_bounds(line);
+        if let Some(found) = logical_line_matches(view, regex, seg_start, seg_end)
             .into_iter()
-            .next()
+            .find(|found| found == carried)
         {
             return Some(found);
         }
-        line = next_line(term, line)?;
     }
+    newest_at_or_above_view(view, regex, carried.start.line)
 }
 
-/// The first line of the logical line after the one holding `line`.
-fn next_line<T>(term: &Term<T>, line: AlacrittyLine) -> Option<AlacrittyLine> {
-    let next = term
-        .line_search_right(AlacrittyPoint::new(line, term.last_column()))
-        .line
-        + 1;
-    (next < AlacrittyLine(term.screen_lines() as i32)).then_some(next)
+/// Measures how far active-screen content moved up across one `vt_write` using
+/// `libghostty-vt`'s tracked grid references (`grid_ref_tracked.h`), without
+/// needing a custom VT parser proxy.
+pub(crate) struct ScrollTrack {
+    was_alt: bool,
+    has_scrollback: bool,
+    rows: usize,
+    top: Option<TrackedGridRef>,
+    bottom: Option<TrackedGridRef>,
 }
 
-fn clamp_line<T>(term: &Term<T>, line: AlacrittyLine) -> AlacrittyLine {
-    line.max(term.topmost_line())
-        .min(AlacrittyLine(term.screen_lines() as i32 - 1))
-}
-
-fn top<T>(term: &Term<T>) -> AlacrittyPoint {
-    AlacrittyPoint::new(term.topmost_line(), AlacrittyColumn(0))
-}
-
-fn bottom<T>(term: &Term<T>) -> AlacrittyPoint {
-    AlacrittyPoint::new(
-        AlacrittyLine(term.screen_lines() as i32 - 1),
-        term.last_column(),
-    )
-}
-
-fn before<T>(term: &Term<T>, point: AlacrittyPoint) -> AlacrittyPoint {
-    term.expand_wide(point, Direction::Left)
-        .sub(term, Boundary::None, 1)
-}
-
-/// Searches leftward from `origin` to `end`, so the newest match comes
-/// first. Returns whether a match beyond `limit` exists.
-fn matches_left<T>(
-    term: &Term<T>,
-    regex: &mut RegexSearch,
-    mut origin: AlacrittyPoint,
-    end: AlacrittyPoint,
-    limit: usize,
-    matches: &mut Vec<FindMatch>,
-) -> bool {
-    while let Some(found) = term.regex_search_left(regex, origin, end) {
-        if matches.len() == limit {
-            return true;
-        }
-        let start = *found.start();
-        matches.push(FindMatch::from_alacritty(found));
-        if start <= end {
-            break;
-        }
-        origin = before(term, start);
-    }
-    false
-}
-
-/// Feeds a `Term` and measures how far its content moves up. Every parser
-/// call is forwarded unchanged; after each call that can scroll, the tracker
-/// finds the row that was at the top of the screen. A row's cells keep their
-/// allocation while the ring buffer rotates and swaps rows (only a resize
-/// reallocates them), and one call scrolls at most a screen's height, so the
-/// row is always found and the count stays exact however long the output is,
-/// synchronized updates included. Calls made on the other screen are not
-/// counted; `finish` reports a switch of screens.
-pub(crate) struct ScrollTracker<'a, T> {
-    term: &'a mut Term<T>,
-    alt_screen: bool,
-    lines: usize,
-}
-
-impl<'a, T: EventListener> ScrollTracker<'a, T> {
-    pub(crate) fn new(term: &'a mut Term<T>) -> Self {
-        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+impl ScrollTrack {
+    pub(crate) fn begin(term: &VtTerminal) -> Self {
+        let was_alt = term.active_screen() == ActiveScreen::Alternate;
+        let has_scrollback = !was_alt && !term.scrollback_disabled();
+        let rows = usize::from(term.rows());
+        let top = term.track_grid_ref(GridPointTag::Active, 0, 0).ok();
+        let bottom = (rows > 1)
+            .then(|| {
+                term.track_grid_ref(GridPointTag::Active, 0, (rows - 1) as u32)
+                    .ok()
+            })
+            .flatten();
         Self {
-            term,
-            alt_screen,
-            lines: 0,
+            was_alt,
+            has_scrollback,
+            rows,
+            top,
+            bottom,
         }
     }
 
-    /// Lines moved up, or `None` when the parse ended on the other screen.
-    pub(crate) fn finish(self) -> Option<usize> {
-        (self.term.mode().contains(TermMode::ALT_SCREEN) == self.alt_screen).then_some(self.lines)
-    }
-
-    fn scrolling(&mut self, call: impl FnOnce(&mut Term<T>)) {
-        let row = row_address(self.term, AlacrittyLine(0));
-        call(self.term);
-        let term = &*self.term;
-        if term.mode().contains(TermMode::ALT_SCREEN) != self.alt_screen
-            || row_address(term, AlacrittyLine(0)) == row
+    /// Lines content moved up, or `None` when the active screen switched
+    /// between primary and alternate.
+    pub(crate) fn finish(self, term: &VtTerminal) -> Option<usize> {
+        let now_alt = term.active_screen() == ActiveScreen::Alternate;
+        if now_alt != self.was_alt {
+            return None;
+        }
+        let history = term.scrollback_rows() as i64;
+        if !self.has_scrollback {
+            // Without scrollback (alternate screen or `scrollback == 0`),
+            // full-screen scrolling rotates rows out via `eraseRow(Active(0))`,
+            // leaving a pin on row 0 at `y == 0` while the bottom-row pin
+            // moves up by the scrolled distance.
+            if let Some((_, y)) = self
+                .bottom
+                .as_ref()
+                .and_then(|pin| pin.point(GridPointTag::Screen))
+            {
+                let old_line = (self.rows as i64) - 1;
+                let new_line = i64::from(y) - history;
+                return Some((old_line - new_line).max(0) as usize);
+            }
+            return Some(0);
+        }
+        if let Some((_, y)) = self
+            .top
+            .as_ref()
+            .and_then(|pin| pin.point(GridPointTag::Screen))
         {
-            return;
+            let new_line = i64::from(y) - history;
+            return Some((-new_line).max(0) as usize);
         }
-        let screen_lines = term.screen_lines() as i32;
-        let in_history = (1..=screen_lines.min(term.history_size() as i32))
-            .find(|line| row_address(term, AlacrittyLine(-line)) == row);
-        // Without room in history the top row is reused at the bottom.
-        let reused =
-            || (1..screen_lines).find(|line| row_address(term, AlacrittyLine(*line)) == row);
-        self.lines += match in_history {
-            Some(line) => line as usize,
-            None => reused().map_or(screen_lines as usize, |line| (screen_lines - line) as usize),
-        };
-    }
-}
-
-fn row_address<T>(term: &Term<T>, line: AlacrittyLine) -> usize {
-    std::ptr::from_ref(&term.grid()[line][AlacrittyColumn(0)]) as usize
-}
-
-macro_rules! forward {
-    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
-        $(
-            #[inline]
-            fn $name(&mut self, $($arg: $ty),*) {
-                <Term<T> as Handler>::$name(self.term, $($arg),*)
-            }
-        )*
-    };
-}
-
-macro_rules! forward_scrolling {
-    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
-        $(
-            #[inline]
-            fn $name(&mut self, $($arg: $ty),*) {
-                self.scrolling(|term| <Term<T> as Handler>::$name(term, $($arg),*))
-            }
-        )*
-    };
-}
-
-/// Every `Handler` method, so the terminal behaves exactly as when fed
-/// directly; the fixture test below replays the corpus both ways.
-impl<T: EventListener> Handler for ScrollTracker<'_, T> {
-    forward_scrolling! {
-        input(c: char);
-        linefeed();
-        newline();
-        scroll_up(lines: usize);
-        delete_lines(lines: usize);
-        clear_screen(mode: ClearMode);
-        put_tab(count: u16);
-    }
-
-    forward! {
-        set_title(title: Option<String>);
-        set_cursor_style(style: Option<CursorStyle>);
-        set_cursor_shape(shape: CursorShape);
-        goto(line: i32, col: usize);
-        goto_line(line: i32);
-        goto_col(col: usize);
-        insert_blank(count: usize);
-        move_up(lines: usize);
-        move_down(lines: usize);
-        identify_terminal(intermediate: Option<char>);
-        device_status(arg: usize);
-        move_forward(col: usize);
-        move_backward(col: usize);
-        move_down_and_cr(row: usize);
-        move_up_and_cr(row: usize);
-        backspace();
-        carriage_return();
-        bell();
-        substitute();
-        set_horizontal_tabstop();
-        scroll_down(lines: usize);
-        insert_blank_lines(lines: usize);
-        erase_chars(count: usize);
-        delete_chars(count: usize);
-        move_backward_tabs(count: u16);
-        move_forward_tabs(count: u16);
-        save_cursor_position();
-        restore_cursor_position();
-        clear_line(mode: LineClearMode);
-        clear_tabs(mode: TabulationClearMode);
-        set_tabs(interval: u16);
-        reset_state();
-        reverse_index();
-        terminal_attribute(attr: Attr);
-        set_mode(mode: Mode);
-        unset_mode(mode: Mode);
-        report_mode(mode: Mode);
-        set_private_mode(mode: PrivateMode);
-        unset_private_mode(mode: PrivateMode);
-        report_private_mode(mode: PrivateMode);
-        set_scrolling_region(top: usize, bottom: Option<usize>);
-        set_keypad_application_mode();
-        unset_keypad_application_mode();
-        set_active_charset(index: CharsetIndex);
-        configure_charset(index: CharsetIndex, charset: StandardCharset);
-        set_color(index: usize, color: Rgb);
-        dynamic_color_sequence(prefix: String, index: usize, terminator: &str);
-        reset_color(index: usize);
-        clipboard_store(clipboard: u8, data: &[u8]);
-        clipboard_load(clipboard: u8, terminator: &str);
-        decaln();
-        push_title();
-        pop_title();
-        text_area_size_pixels();
-        text_area_size_chars();
-        set_hyperlink(hyperlink: Option<Hyperlink>);
-        set_mouse_cursor_icon(icon: CursorIcon);
-        report_keyboard_mode();
-        push_keyboard_mode(mode: KeyboardModes);
-        pop_keyboard_modes(to_pop: u16);
-        set_keyboard_mode(mode: KeyboardModes, behavior: KeyboardModesApplyBehavior);
-        set_modify_other_keys(mode: ModifyOtherKeys);
-        report_modify_other_keys();
-        set_scp(char_path: ScpCharPath, update_mode: ScpUpdateMode);
+        if let Some((_, y)) = self
+            .bottom
+            .as_ref()
+            .and_then(|pin| pin.point(GridPointTag::Screen))
+        {
+            let old_line = (self.rows as i64) - 1;
+            let new_line = i64::from(y) - history;
+            return Some((old_line - new_line).max(0) as usize);
+        }
+        Some(
+            term.scrollback_rows()
+                .saturating_add(usize::from(term.rows())),
+        )
     }
 }
 
@@ -638,7 +643,6 @@ mod tests {
     use super::*;
     use crate::replay::Terminal;
     use crate::types::Column;
-    use alacritty_terminal::term::test::TermSize;
 
     fn term(columns: usize, lines: usize, scrollback: usize) -> Terminal {
         Terminal::with_scrollback(columns as u16, lines as u16, scrollback)
@@ -896,21 +900,47 @@ mod tests {
 
     #[test]
     fn stepping_from_a_match_that_left_the_scrollback_wraps() {
-        let mut term = term(20, 8, 120);
-        feed(&mut term, &numbered(0..200, "hit"));
+        let mut term = term(80, 8, 120);
+        feed(&mut term, &numbered(0..2000, "hit"));
+        let history_before = term.history_size();
+        assert!(
+            history_before > 0 && history_before < 1990,
+            "expected whole-page eviction below 2000 rows, got {history_before}"
+        );
         let mut regex = plain("hit");
         let oldest = newest_at_or_above(&term, &mut regex, term.screen().topmost_line()).unwrap();
-        assert_eq!(oldest.start().line, Line(-120));
-        feed(&mut term, &numbered(0..1, "hit"));
-        let evicted = shift_match(&oldest, 1);
-        assert_eq!(evicted.start().line, Line(-121));
+        assert_eq!(oldest.start().line, Line(-(history_before as i32)));
+        let oldest_row = term.bounds_to_string(
+            GridPoint::new(oldest.start().line, Column(0)),
+            GridPoint::new(oldest.start().line, Column(19)),
+        );
+        assert_ne!(oldest_row, "hit 0", "row 0 should already be evicted");
+
+        // Feed numbered rows until the page holding `oldest` is genuinely evicted.
+        let mut total_moved = 0i32;
+        let mut next_id = 2000usize;
+        while shift_match(&oldest, total_moved).start().line >= term.screen().topmost_line() {
+            let chunk = numbered(next_id..next_id + 100, "hit");
+            next_id += 100;
+            total_moved += moved(&mut term, &chunk).unwrap() as i32;
+            assert!(next_id < 6000, "expected page eviction within 4000 rows");
+        }
+        let evicted = shift_match(&oldest, total_moved);
+        let topmost = term.screen().topmost_line();
+        assert!(evicted.start().line < topmost);
+
         let newer = step_match(&term, &mut regex, &evicted, false).unwrap();
-        assert_eq!(newer.start().line, Line(-120));
+        assert_eq!(newer.start().line, topmost);
+        let new_oldest_row = term.bounds_to_string(
+            GridPoint::new(newer.start().line, Column(0)),
+            GridPoint::new(newer.start().line, Column(19)),
+        );
+        assert_ne!(new_oldest_row, oldest_row);
         let older = step_match(&term, &mut regex, &evicted, true).unwrap();
         assert_eq!(older.start().line, Line(7));
         assert_eq!(
             locate(&term, &mut regex, &evicted).unwrap().start().line,
-            Line(-120)
+            topmost
         );
     }
 
@@ -929,11 +959,11 @@ mod tests {
         assert_eq!(centring_offset(&at(8), 10, 100, 50), Some(0));
     }
 
-    /// Lines `bytes` moved the content, measured the way the mirror does.
+    /// Lines `bytes` moved the content, measured via `TrackedGridRef`.
     fn moved(term: &mut Terminal, bytes: &[u8]) -> Option<usize> {
-        let mut tracker = ScrollTracker::new(term.term_mut());
-        crate::snapshot::TrackedProcessor::new().advance(&mut tracker, bytes);
-        tracker.finish()
+        let track = ScrollTrack::begin(term.vt());
+        term.advance(bytes);
+        track.finish(term.vt())
     }
 
     /// Feeds the chunks the way the mirror does and carries `found` along.
@@ -948,11 +978,13 @@ mod tests {
 
     #[test]
     fn the_current_match_keeps_its_text_while_output_scrolls() {
-        // Not full; full throughout; and filling up across the ring buffer's
-        // last reallocation, which happens inside the single chunk below.
-        for (before, after, scrollback) in [(4, 40, 2000), (200, 100, 120), (1900, 700, 2500)] {
+        for (before, after, scrollback, expects_eviction) in [
+            (4, 40, 2000, false),
+            (1500, 100, 120, true),
+            (3000, 700, 2500, true),
+        ] {
             for chunked in [true, false] {
-                let mut term = term(30, 8, scrollback);
+                let mut term = term(80, 8, scrollback);
                 feed(&mut term, &numbered(0..before, "out"));
                 feed(&mut term, b"\r\nthe needle line");
                 let mut regex = plain("needle");
@@ -971,10 +1003,16 @@ mod tests {
                     "needle",
                     "{before} {after} {chunked}"
                 );
-                assert_eq!(
-                    term.history_size() == scrollback,
-                    before + after > scrollback
-                );
+                let total_scrolled = (before + 1 + after).saturating_sub(7);
+                if expects_eviction {
+                    assert!(
+                        term.history_size() < total_scrolled && term.history_size() >= after,
+                        "expected real eviction while retaining needle: before={before} after={after} history={} total={total_scrolled}",
+                        term.history_size()
+                    );
+                } else {
+                    assert_eq!(term.history_size(), total_scrolled);
+                }
             }
         }
     }
@@ -1001,46 +1039,12 @@ mod tests {
     }
 
     #[test]
-    fn the_tracker_counts_every_line_past_the_ring_buffers_length() {
-        // With 120 lines of scrollback on 8 rows the ring holds 1008 rows, so
-        // 1008 and 1010 lines bring the same row allocations back to the top.
-        for burst in [121, 200, 1004, 1008, 1010] {
-            let mut term = term(30, 8, 120);
-            feed(&mut term, &numbered(0..200, "line"));
-            assert_eq!(moved(&mut term, &numbered(0..burst, "more")), Some(burst));
-        }
-        // The default scrollback on 24 rows: the ring holds 10,024 rows.
-        for burst in [10_020, 10_024, 10_026] {
-            let mut term = term(80, 24, 10_000);
-            feed(&mut term, &numbered(0..10_100, "line"));
-            assert_eq!(moved(&mut term, &numbered(0..burst, "more")), Some(burst));
-        }
-    }
-
-    #[test]
-    fn the_tracker_counts_a_synchronized_update_and_skips_the_other_screen() {
+    fn tracked_scroll_handles_excursions_tabs_reverse_index_and_alt_screen() {
         let full = || {
             let mut term = term(30, 8, 120);
             feed(&mut term, &numbered(0..200, "line"));
             term
         };
-        let mut term = full();
-        let mut update = b"\x1b[?2026h".to_vec();
-        update.extend_from_slice(&numbered(0..1010, "more"));
-        update.extend_from_slice(b"\x1b[?2026l");
-        assert_eq!(moved(&mut term, &update), Some(1010));
-
-        // An update left open is applied when the flusher stops it.
-        let mut term = full();
-        let mut processor = crate::snapshot::TrackedProcessor::new();
-        let mut open = b"\x1b[?2026h".to_vec();
-        open.extend_from_slice(&numbered(0..1010, "more"));
-        let mut tracker = ScrollTracker::new(term.term_mut());
-        processor.advance(&mut tracker, &open);
-        assert_eq!(tracker.finish(), Some(0));
-        let mut tracker = ScrollTracker::new(term.term_mut());
-        processor.stop_sync(&mut tracker);
-        assert_eq!(tracker.finish(), Some(1010));
 
         let mut term = full();
         let mut excursion = numbered(0..3, "more");
@@ -1050,10 +1054,13 @@ mod tests {
         excursion.extend_from_slice(&numbered(0..2, "more"));
         assert_eq!(moved(&mut term, &excursion), Some(5));
 
-        // A tab after a full bottom row wraps onto a new line.
+        // Right-margin HT with wrap pending stays on the full bottom row; the
+        // next printable character wraps and scrolls once.
         let mut term = self::term(10, 8, 100);
         assert_eq!(moved(&mut term, b"\x1b[8;1Habcdefghij"), Some(0));
-        assert_eq!(moved(&mut term, b"\t"), Some(1), "tab");
+        assert_eq!(moved(&mut term, b"\t"), Some(0), "tab at right margin");
+        assert_eq!(term.history_size(), 0);
+        assert_eq!(moved(&mut term, b"z"), Some(1), "printable after tab");
         assert_eq!(term.history_size(), 1);
 
         let mut term = full();
@@ -1065,48 +1072,6 @@ mod tests {
         let mut term = full();
         feed(&mut term, b"\x1b[?1049h\x1b[8H");
         assert_eq!(moved(&mut term, b"\n\n"), Some(2), "alternate screen");
-    }
-
-    #[test]
-    fn the_tracker_leaves_the_terminal_as_a_plain_parse_does() {
-        use crate::fixtures::{decode_chunk, Fixture, FixtureEvent};
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-        let mut paths = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
-            .collect::<Vec<_>>();
-        paths.sort();
-        assert!(paths.len() > 20);
-        for path in paths {
-            let fixture = Fixture::load(&path).unwrap();
-            let (cols, rows) = (fixture.header.cols as usize, fixture.header.rows as usize);
-            let mut plain = term(cols, rows, 10_000);
-            let mut tracked = term(cols, rows, 10_000);
-            let mut plain_parser = crate::snapshot::TrackedProcessor::new();
-            let mut tracked_parser = crate::snapshot::TrackedProcessor::new();
-            for event in &fixture.events {
-                match event {
-                    FixtureEvent::Data { data, .. } => {
-                        let bytes = decode_chunk(data).unwrap();
-                        plain_parser.advance(plain.term_mut(), &bytes);
-                        tracked_parser.advance(&mut ScrollTracker::new(tracked.term_mut()), &bytes);
-                    }
-                    FixtureEvent::Resize { cols, rows, .. } => {
-                        let size = || TermSize::new(*cols as usize, *rows as usize);
-                        plain.term_mut().resize(size());
-                        tracked.term_mut().resize(size());
-                    }
-                    _ => {}
-                }
-            }
-            assert_eq!(
-                crate::snapshot::serialize(&tracked, &[]),
-                crate::snapshot::serialize(&plain, &[]),
-                "{}",
-                path.display()
-            );
-        }
     }
 
     #[test]

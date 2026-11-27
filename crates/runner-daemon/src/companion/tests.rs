@@ -235,6 +235,7 @@ impl Core for Fake {
             snapshot: TerminalSnapshot {
                 seq: subscriber_id * 10,
                 activity: None,
+                format: Default::default(),
                 cols: 80,
                 rows: 24,
                 controller: TerminalController::Desktop,

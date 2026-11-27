@@ -877,6 +877,11 @@ impl Terminal {
                     *mut c_void,
                     *mut sys::GhosttyColorScheme,
                 ) -> bool = on_color_scheme;
+                let device_attributes: unsafe extern "C" fn(
+                    sys::GhosttyTerminal,
+                    *mut c_void,
+                    *mut sys::GhosttyDeviceAttributes,
+                ) -> bool = on_device_attributes;
                 let clipboard_write: unsafe extern "C" fn(
                     sys::GhosttyTerminal,
                     *mut c_void,
@@ -923,6 +928,11 @@ impl Terminal {
                     self.raw,
                     sys::GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
                     color_scheme as *const c_void,
+                ))?;
+                check(sys::ghostty_terminal_set(
+                    self.raw,
+                    sys::GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
+                    device_attributes as *const c_void,
                 ))?;
                 check(sys::ghostty_terminal_set(
                     self.raw,
@@ -1066,12 +1076,15 @@ impl Terminal {
 
     pub(crate) fn set_scrollback_lines(&mut self, lines: usize) -> Result<()> {
         self.bump_mutation_gen();
-        let unlimited_bytes: usize = usize::MAX;
+        // `SCROLLBACK_MAX_BYTES = 0` disables scrollback and erases retained
+        // history (terminal.h:2328); non-zero line limits lift the byte cap so
+        // line count governs page eviction.
+        let bytes_limit: usize = if lines == 0 { 0 } else { usize::MAX };
         unsafe {
             check(sys::ghostty_terminal_set(
                 self.raw,
                 sys::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-                (&raw const unlimited_bytes).cast(),
+                (&raw const bytes_limit).cast(),
             ))?;
             check(sys::ghostty_terminal_set(
                 self.raw,
@@ -1185,6 +1198,24 @@ impl Terminal {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn set_theme_defaults(
+        &mut self,
+        theme: crate::palette::TerminalPalette,
+    ) -> Result<()> {
+        let base = crate::palette::base_palette_for(theme);
+        self.set_color_scheme(if theme.is_light() {
+            ColorScheme::Light
+        } else {
+            ColorScheme::Dark
+        });
+        self.set_default_colors(
+            Some(theme.foreground),
+            Some(theme.background),
+            Some(theme.cursor),
+            Some(&base),
+        )
     }
 
     pub(crate) fn set_default_cursor_style(
@@ -1422,6 +1453,18 @@ impl Terminal {
         rows
     }
 
+    pub(crate) fn scrollback_disabled(&self) -> bool {
+        let mut bytes: usize = 0;
+        let rc = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_BYTES,
+                (&raw mut bytes).cast(),
+            )
+        };
+        rc == sys::GHOSTTY_SUCCESS && bytes == 0
+    }
+
     pub(crate) fn viewport_active(&self) -> bool {
         let mut active = true;
         unsafe {
@@ -1468,20 +1511,116 @@ impl Terminal {
         read_terminal_rgb(self.raw, sys::GHOSTTY_TERMINAL_DATA_COLOR_CURSOR)
     }
 
+    pub(crate) fn color_foreground_default(&self) -> Option<Rgb> {
+        read_terminal_rgb(
+            self.raw,
+            sys::GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND_DEFAULT,
+        )
+    }
+
+    pub(crate) fn color_background_default(&self) -> Option<Rgb> {
+        read_terminal_rgb(
+            self.raw,
+            sys::GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND_DEFAULT,
+        )
+    }
+
+    pub(crate) fn color_cursor_default(&self) -> Option<Rgb> {
+        read_terminal_rgb(self.raw, sys::GHOSTTY_TERMINAL_DATA_COLOR_CURSOR_DEFAULT)
+    }
+
     pub(crate) fn color_palette(&self) -> [Rgb; 256] {
-        let mut raw = [sys::GhosttyColorRgb::default(); 256];
+        read_terminal_palette(self.raw, sys::GHOSTTY_TERMINAL_DATA_COLOR_PALETTE)
+    }
+
+    pub(crate) fn color_palette_default(&self) -> [Rgb; 256] {
+        read_terminal_palette(self.raw, sys::GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT)
+    }
+
+    pub(crate) fn cursor_sgr_style(&self) -> Style {
+        let mut raw = sys::GhosttyStyle::default();
         unsafe {
             sys::ghostty_terminal_get(
                 self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_COLOR_PALETTE,
-                raw.as_mut_ptr().cast(),
+                sys::GHOSTTY_TERMINAL_DATA_CURSOR_SGR_STYLE,
+                (&raw mut raw).cast(),
             );
         }
-        std::array::from_fn(|i| Rgb {
-            r: raw[i].r,
-            g: raw[i].g,
-            b: raw[i].b,
-        })
+        Style::from_raw(raw)
+    }
+
+    pub(crate) fn mouse_tracking(&self) -> bool {
+        let mut active = false;
+        unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING,
+                (&raw mut active).cast(),
+            );
+        }
+        active
+    }
+
+    pub(crate) fn display_offset_from_bottom(&self) -> usize {
+        let sb = self.scrollbar();
+        let max_offset = sb.total.saturating_sub(sb.len);
+        max_offset.saturating_sub(sb.offset) as usize
+    }
+
+    /// Format VT bytes preserving modes, palette, tabs, cursor, styles and
+    /// hyperlinks, trimmed to at most `history` scrollback rows.
+    pub(crate) fn format_vt_with_history(&self, history: usize) -> Result<Vec<u8>> {
+        let opts = FormatOptions {
+            kind: FormatKind::Vt,
+            unwrap: false,
+            trim: false,
+            extras: sys::GHOSTTY_FORMATTER_EXTRAS_ALL,
+        };
+        let scrollback = self.scrollback_rows();
+        if history >= scrollback {
+            return self.format(opts);
+        }
+        let cols = self.cols();
+        let total = self.total_rows();
+        if cols == 0 || total == 0 {
+            return self.format(opts);
+        }
+        let start_y = (scrollback - history) as u32;
+        let end_y = (total - 1) as u32;
+        let Some(start_ref) = self.grid_ref(GridPointTag::Screen, 0, start_y) else {
+            return self.format(opts);
+        };
+        let Some(end_ref) = self.grid_ref(GridPointTag::Screen, cols - 1, end_y) else {
+            return self.format(opts);
+        };
+        let sel = Selection::new(start_ref, end_ref, false)?;
+        self.format_selection(opts, &sel)
+    }
+
+    /// Format a single row in VT mode without extras (used lazily when a row
+    /// carries OSC 8 hyperlinks to recover explicit `id=` parameters).
+    pub(crate) fn format_row_vt(&self, tag: GridPointTag, y: u32) -> Option<Vec<u8>> {
+        let cols = self.cols();
+        if cols == 0 {
+            return None;
+        }
+        let start = self.grid_ref(tag, 0, y)?;
+        let end = self.grid_ref(tag, cols - 1, y)?;
+        let sel = Selection::new(start, end, false).ok()?;
+        let opts = FormatOptions {
+            kind: FormatKind::Vt,
+            unwrap: false,
+            trim: false,
+            extras: sys::GHOSTTY_FORMATTER_EXTRAS_NONE,
+        };
+        self.format_selection(opts, &sel).ok()
+    }
+
+    /// Read the last printed character (for `CSI b` REP continuation in
+    /// companion snapshots) from Ghostty's binary snapshot TERMINAL header.
+    pub(crate) fn previous_char(&self) -> Option<char> {
+        let blob = self.encode_snapshot().ok()?;
+        parse_snapshot_previous_char(&blob)
     }
 
     pub(crate) fn memory_usage(&self) -> Result<sys::GhosttyTerminalMemoryUsage> {
@@ -1988,6 +2127,42 @@ fn read_terminal_rgb(raw: sys::GhosttyTerminal, data: sys::GhosttyTerminalData) 
     })
 }
 
+fn read_terminal_palette(raw: sys::GhosttyTerminal, data: sys::GhosttyTerminalData) -> [Rgb; 256] {
+    let mut buf = [sys::GhosttyColorRgb::default(); 256];
+    unsafe {
+        sys::ghostty_terminal_get(raw, data, buf.as_mut_ptr().cast());
+    }
+    std::array::from_fn(|i| Rgb {
+        r: buf[i].r,
+        g: buf[i].g,
+        b: buf[i].b,
+    })
+}
+
+/// Extract `previous_codepoint` (offset 25..29 of the TERMINAL payload) from a
+/// v1 Ghostty binary snapshot (`envelope.zig`, `record.zig`, `terminal.zig`).
+pub(crate) fn parse_snapshot_previous_char(blob: &[u8]) -> Option<char> {
+    if blob.len() < 10 + 10 + 103 || &blob[..8] != b"GHOSTSNP" {
+        return None;
+    }
+    let version = u16::from_le_bytes([blob[8], blob[9]]);
+    if version != 1 {
+        return None;
+    }
+    let tag = u16::from_le_bytes([blob[10], blob[11]]);
+    let payload_len = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]) as usize;
+    if tag != 1 || payload_len < 103 || blob.len() < 20 + payload_len {
+        return None;
+    }
+    let payload = &blob[20..20 + payload_len];
+    let cp = u32::from_le_bytes([payload[25], payload[26], payload[27], payload[28]]);
+    if cp == u32::MAX {
+        None
+    } else {
+        char::from_u32(cp)
+    }
+}
+
 fn ghostty_string_bytes<'a>(s: sys::GhosttyString) -> &'a [u8] {
     if s.ptr.is_null() || s.len == 0 {
         &[]
@@ -2139,6 +2314,25 @@ unsafe extern "C" fn on_color_scheme(
         unsafe { *out = scheme.to_raw() };
     }));
     res.is_ok()
+}
+
+unsafe extern "C" fn on_device_attributes(
+    _terminal: sys::GhosttyTerminal,
+    _userdata: *mut c_void,
+    out: *mut sys::GhosttyDeviceAttributes,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let attrs = unsafe { &mut *out };
+    // VT102 with no feature list emits `ESC[?6c`, matching Runner's established DA1 reply.
+    attrs.primary.conformance_level = sys::GHOSTTY_DA_CONFORMANCE_VT102 as u16;
+    attrs.primary.num_features = 0;
+    attrs.secondary.device_type = sys::GHOSTTY_DA_DEVICE_TYPE_VT220 as u16;
+    attrs.secondary.firmware_version = 0;
+    attrs.secondary.rom_cartridge = 0;
+    attrs.tertiary.unit_id = 0;
+    true
 }
 
 unsafe extern "C" fn on_clipboard_write(

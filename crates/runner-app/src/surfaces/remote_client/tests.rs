@@ -470,6 +470,7 @@ impl Transport for Fake {
             snapshot: TerminalSnapshot {
                 seq: 1,
                 activity: None,
+                format: Default::default(),
                 cols,
                 rows,
                 controller: self.controller.lock().unwrap().clone(),

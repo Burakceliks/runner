@@ -88,6 +88,7 @@ impl Transport for RecordingHost {
             snapshot: TerminalSnapshot {
                 seq: 0,
                 activity: None,
+                format: Default::default(),
                 cols: 80,
                 rows: 24,
                 controller: self.controller.lock().unwrap().clone(),
