@@ -1087,7 +1087,11 @@ impl Terminal {
             return Ok((0, false));
         }
         self.bump_mutation_gen();
-        let mask = sys::GHOSTTY_TERMINAL_BOUNDARY_GROUND | sys::GHOSTTY_TERMINAL_BOUNDARY_OSC_END;
+        // Bindgen emits C enums as `c_int` under MSVC and `c_uint` on Unix,
+        // while `vt_write_until` takes a fixed `uint32_t` bitmask.
+        #[allow(clippy::unnecessary_cast)]
+        let mask: u32 =
+            (sys::GHOSTTY_TERMINAL_BOUNDARY_GROUND | sys::GHOSTTY_TERMINAL_BOUNDARY_OSC_END) as u32;
         let mut stop = sys::GhosttyTerminalWriteStop {
             size: size_of::<sys::GhosttyTerminalWriteStop>(),
             ..Default::default()

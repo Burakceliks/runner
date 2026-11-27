@@ -1413,6 +1413,7 @@ impl ModelActor {
                 if ready.send(data).is_err() {
                     return true;
                 }
+                #[cfg_attr(not(any(test, feature = "test-support")), allow(clippy::never_loop))]
                 while let Ok(msg) = session.recv() {
                     match msg {
                         #[cfg(any(test, feature = "test-support"))]
