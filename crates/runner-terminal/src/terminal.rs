@@ -868,7 +868,6 @@ impl MirrorActor {
         let was_held = self.render_hold_deadline.is_some();
         let wrote_printable = self.visible_scanner.feed(bytes);
         let has_viewers = self.shared.viewers.load(Ordering::Acquire) > 0;
-        let display_offset = self.term.display_offset_from_bottom();
         let before_hash = if wrote_printable {
             None
         } else {
@@ -902,7 +901,9 @@ impl MirrorActor {
         self.term.clamp_kitty_keyboard_flags();
 
         if let Some(lines) = moved.filter(|lines| *lines > 0) {
-            if display_offset == 0 && self.shared.viewport_holds.load(Ordering::Acquire) > 0 {
+            if self.term.display_offset_from_bottom() == 0
+                && self.shared.viewport_holds.load(Ordering::Acquire) > 0
+            {
                 let delta = -(isize::try_from(lines).unwrap_or(isize::MAX));
                 let _ = self.term.scroll_viewport(ScrollViewport::Delta(delta));
             }

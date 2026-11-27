@@ -5131,6 +5131,28 @@ fn scroll_mark_is_split_invariant_across_su_rep_dl_alt_and_zero_scrollback() {
         assert_eq!(end_alt, None, "end on alt sb={sb}");
     }
 
+    // 4b. A held primary viewport stays pinned by the exact same 5 rows across
+    //     a temporary alternate-screen excursion at every byte split offset.
+    for split in 0..=excursion_stream.len() {
+        let (mirror, _tx, _) = scripted_mirror(false);
+        mirror.configure(100, CursorShape::Block, false);
+        mirror.resize_local(20, 4);
+        let _hold = mirror.hold_viewport();
+        let origin = mirror.scroll_mark();
+        mirror.test_feed(1, &excursion_stream[..split]);
+        mirror.test_feed(2, &excursion_stream[split..]);
+        assert_eq!(
+            origin.moved_since(mirror.scroll_mark()),
+            Some(5),
+            "held excursion scroll mark mismatch at split={split}"
+        );
+        assert_eq!(
+            mirror.display_offset(),
+            5,
+            "held primary viewport offset mismatch at split={split}"
+        );
+    }
+
     // 5. Physical screen reset / replacement (`RIS`, ESC c) starts a fresh
     //    generation for both primary and a freshly reallocated alternate screen
     //    rather than subtracting unrelated counters.
@@ -5255,13 +5277,20 @@ fn companion_vt_preserves_saved_pending_wrap_charsets_overline_and_primary_origi
         let vt_snap = model.snapshot_with_history(1, 0);
         let mut reference = crate::replay::Terminal::from_snapshot(&bin_snap).unwrap();
         let mut remote = crate::replay::Terminal::from_snapshot(&vt_snap).unwrap();
-        let assert_attr_rows = name != "cursor-wrap-park";
-        if assert_attr_rows {
+        assert_eq!(
+            remote.snapshot_state().active_grid.rows,
+            reference.snapshot_state().active_grid.rows,
+            "{name}: pre-follow cell attributes mismatch"
+        );
+        if name == "cursor-wrap-park" {
+            let first = GridPoint::new(Line(0), Column(0));
+            let last = GridPoint::new(Line(1), Column(2));
             assert_eq!(
-                remote.snapshot_state().active_grid.rows,
-                reference.snapshot_state().active_grid.rows,
-                "{name}: pre-follow cell attributes mismatch"
+                remote.bounds_to_string(first, last),
+                reference.bounds_to_string(first, last),
+                "{name}: pre-follow copy parity across blank soft wrap"
             );
+            assert_eq!(remote.bounds_to_string(first, last), "        ALT");
         }
         assert_eq!(
             remote.screen().visible_lines(),

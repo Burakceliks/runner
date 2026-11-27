@@ -53,6 +53,11 @@ no_scrollback: bool = false,
 /// (into scrollback or discarded on no-scrollback screens).
 scroll_up_rows: u64 = 0,
 
+/// Monotonic epoch incremented on in-place `Screen.reset`, kept distinct from
+/// `ScreenSet.generations` which tracks `PageList` allocation lifetimes for
+/// `TrackedGridRef` pin cleanup.
+scroll_epoch: u64 = 0,
+
 /// The current cursor position
 cursor: Cursor,
 
@@ -485,6 +490,7 @@ pub fn reset(self: *Screen) void {
 
     // Reset our basic state
     self.scroll_up_rows = 0;
+    self.scroll_epoch +%= 1;
     self.saved_cursor = null;
     self.charset = .{};
     self.kitty_keyboard = .{};

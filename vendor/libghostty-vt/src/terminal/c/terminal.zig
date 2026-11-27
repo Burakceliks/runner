@@ -2199,7 +2199,8 @@ fn getTyped(
             lib.sizedWrite(out, .init(t));
         },
         .scroll_up_rows => out.* = t.screens.active.scroll_up_rows,
-        .screen_generation => out.* = @intCast(t.screens.generation(t.screens.active_key)),
+        .screen_generation => out.* = (@as(u64, @intCast(t.screens.generation(t.screens.active_key))) << 32) |
+            (t.screens.active.scroll_epoch & 0xFFFF_FFFF),
         _ => comptime unreachable,
     }
 

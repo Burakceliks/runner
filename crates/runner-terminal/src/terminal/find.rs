@@ -578,33 +578,39 @@ impl ScreenScrollTracker {
         &mut self,
         term: &mut VtTerminal,
         bytes: &[u8],
-        feed: impl FnMut(&mut VtTerminal, &[u8]),
+        mut feed: impl FnMut(&mut VtTerminal, &[u8]),
     ) -> Option<usize> {
-        let moved = Self::measure_write(term, bytes, feed);
-        self.sync(term);
-        moved
+        if !bytes.is_empty() {
+            feed(term, bytes);
+        }
+        self.sync(term)
     }
 
-    fn sync(&mut self, term: &VtTerminal) {
+    fn sync(&mut self, term: &VtTerminal) -> Option<usize> {
         let idx = Self::slot(term.active_screen());
         let screen_gen = term.screen_generation();
         let rows = term.scroll_up_rows();
-        let state = match self.screens[idx] {
+        let (state, delta) = match self.screens[idx] {
             Some(mut existing)
                 if existing.screen_gen == screen_gen && rows >= existing.last_rows =>
             {
+                let delta =
+                    usize::try_from(rows.saturating_sub(existing.last_rows)).unwrap_or(usize::MAX);
                 existing.last_rows = rows;
-                existing
+                (existing, Some(delta))
             }
             _ => {
                 let epoch = self.next_epoch;
                 self.next_epoch = self.next_epoch.wrapping_add(1);
-                ScreenEpochState {
-                    screen_gen,
-                    epoch,
-                    base_rows: rows,
-                    last_rows: rows,
-                }
+                (
+                    ScreenEpochState {
+                        screen_gen,
+                        epoch,
+                        base_rows: rows,
+                        last_rows: rows,
+                    },
+                    None,
+                )
             }
         };
         self.screens[idx] = Some(state);
@@ -612,6 +618,7 @@ impl ScreenScrollTracker {
             epoch: state.epoch,
             lines: rows.saturating_sub(state.base_rows),
         };
+        delta
     }
 }
 

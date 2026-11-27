@@ -1959,24 +1959,36 @@ impl Terminal {
             }
             let primary_vt = self.format_active_screen_vt(&blob, history, extras_without_kitty)?;
             bytes.extend_from_slice(&primary_vt);
-            if primary_meta.saved_cursor_present {
+            let need_wrap_fixup = self.has_blank_soft_wrap();
+            if primary_meta.saved_cursor_present || need_wrap_fixup {
                 let wrap_off = !self.mode(dec_mode(7));
                 if wrap_off {
                     bytes.extend_from_slice(b"\x1b[?7h");
                 }
-                let saved_pending = self.format_pending_wrap_cell_at(
-                    primary_meta.saved_cursor.point,
-                    primary_meta.saved_cursor.input_needs_wrap,
-                );
-                emit_saved_cursor_vt(
-                    &mut bytes,
-                    primary_meta,
-                    scroll_top,
-                    parsed.scroll_bottom,
-                    rows,
-                    origin_active,
-                    saved_pending.as_ref(),
-                );
+                if need_wrap_fixup {
+                    self.emit_blank_soft_wrap_fixups(
+                        &mut bytes,
+                        scroll_top,
+                        parsed.scroll_bottom,
+                        rows,
+                        origin_active,
+                    );
+                }
+                if primary_meta.saved_cursor_present {
+                    let saved_pending = self.format_pending_wrap_cell_at(
+                        primary_meta.saved_cursor.point,
+                        primary_meta.saved_cursor.input_needs_wrap,
+                    );
+                    emit_saved_cursor_vt(
+                        &mut bytes,
+                        primary_meta,
+                        scroll_top,
+                        parsed.scroll_bottom,
+                        rows,
+                        origin_active,
+                        saved_pending.as_ref(),
+                    );
+                }
                 let pending_cell = self.format_pending_wrap_cell_at(
                     primary_meta.cursor.point,
                     primary_meta.cursor.input_needs_wrap,
@@ -1987,7 +1999,7 @@ impl Terminal {
                     scroll_top,
                     origin_active,
                     pending_cell.as_ref(),
-                    true,
+                    primary_meta.saved_cursor_present,
                 );
                 if wrap_off {
                     bytes.extend_from_slice(b"\x1b[?7l");
@@ -2043,6 +2055,9 @@ impl Terminal {
         let rows = self.rows();
         let mut out =
             primary.format_active_screen_vt_inner(history, sys::GHOSTTY_FORMATTER_EXTRAS_NONE)?;
+        if primary.has_blank_soft_wrap() {
+            primary.emit_blank_soft_wrap_fixups(&mut out, 0, rows.saturating_sub(1), rows, false);
+        }
         let alt_1049 = self.mode(dec_mode(1049));
         let primary_pending = primary.format_pending_wrap_cell_at(
             primary_meta.cursor.point,
@@ -2102,28 +2117,43 @@ impl Terminal {
                 out.extend_from_slice(b"\x1b[?47h");
             }
         }
+        // Reset alternate cursor and pen defaults so primary's pen/charset/cursor
+        // never bleed into the alternate screen formatter output.
+        out.extend_from_slice(b"\x1b[0m\x1b]8;;\x1b\\\x1b(B\x0f\x1b[0\"q\x1b[H");
 
         let alt_vt = self.format_active_screen_vt(blob, usize::MAX, extras_without_kitty)?;
         out.extend_from_slice(&alt_vt);
         if let Some(alt) = alt_meta {
-            if alt.saved_cursor_present {
+            let need_wrap_fixup = self.has_blank_soft_wrap();
+            if alt.saved_cursor_present || need_wrap_fixup {
                 let wrap_off = !self.mode(dec_mode(7));
                 if wrap_off {
                     out.extend_from_slice(b"\x1b[?7h");
                 }
-                let alt_saved_pending = self.format_pending_wrap_cell_at(
-                    alt.saved_cursor.point,
-                    alt.saved_cursor.input_needs_wrap,
-                );
-                emit_saved_cursor_vt(
-                    &mut out,
-                    alt,
-                    scroll_top,
-                    scroll_bottom,
-                    rows,
-                    origin_active,
-                    alt_saved_pending.as_ref(),
-                );
+                if need_wrap_fixup {
+                    self.emit_blank_soft_wrap_fixups(
+                        &mut out,
+                        scroll_top,
+                        scroll_bottom,
+                        rows,
+                        origin_active,
+                    );
+                }
+                if alt.saved_cursor_present {
+                    let alt_saved_pending = self.format_pending_wrap_cell_at(
+                        alt.saved_cursor.point,
+                        alt.saved_cursor.input_needs_wrap,
+                    );
+                    emit_saved_cursor_vt(
+                        &mut out,
+                        alt,
+                        scroll_top,
+                        scroll_bottom,
+                        rows,
+                        origin_active,
+                        alt_saved_pending.as_ref(),
+                    );
+                }
                 let alt_pending =
                     self.format_pending_wrap_cell_at(alt.cursor.point, alt.cursor.input_needs_wrap);
                 emit_active_cursor_vt(
@@ -2132,7 +2162,7 @@ impl Terminal {
                     scroll_top,
                     origin_active,
                     alt_pending.as_ref(),
-                    true,
+                    alt.saved_cursor_present,
                 );
                 if wrap_off {
                     out.extend_from_slice(b"\x1b[?7l");
@@ -2141,6 +2171,124 @@ impl Terminal {
             emit_kitty_stack_vt(&mut out, &alt.kitty_stack);
         }
         Ok(out)
+    }
+
+    fn has_blank_soft_wrap(&self) -> bool {
+        let cols = self.cols();
+        let rows = self.rows();
+        if cols == 0 || rows < 2 {
+            return false;
+        }
+        for y in 0..u32::from(rows - 1) {
+            if let Some(gref) = self.grid_ref(GridPointTag::Active, cols - 1, y) {
+                if let (Ok(row), Ok(cell)) = (gref.row(), gref.cell()) {
+                    if row.wrap && !cell.has_text && cell.wide == CellWide::Narrow {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Reconstruct blank-ended soft-wrapped rows (`row[y].wrap == true` with an
+    /// unwritten right-edge cell) that `libghostty-vt`'s VT formatter skips via
+    /// `blank_rows` (`\r\n`), so soft-wrap copy parity holds across attach.
+    /// Assumes `DECAWM` is on; caller restores cursor, pen, charsets and `DECAWM`.
+    fn emit_blank_soft_wrap_fixups(
+        &self,
+        out: &mut Vec<u8>,
+        scroll_top: u16,
+        scroll_bottom: u16,
+        rows: u16,
+        origin_active: bool,
+    ) {
+        use std::io::Write as _;
+        let cols = self.cols();
+        if cols == 0 || rows < 2 {
+            return;
+        }
+        let custom_margins = scroll_top != 0 || scroll_bottom != rows.saturating_sub(1);
+        if custom_margins {
+            out.extend_from_slice(b"\x1b[r");
+        }
+        if origin_active {
+            out.extend_from_slice(b"\x1b[?6l");
+        }
+
+        let fmt_opts = FormatOptions {
+            kind: FormatKind::Vt,
+            unwrap: false,
+            trim: false,
+            extras: sys::GHOSTTY_FORMATTER_EXTRAS_NONE,
+        };
+
+        for y in 0..u32::from(rows - 1) {
+            let Some(last_ref) = self.grid_ref(GridPointTag::Active, cols - 1, y) else {
+                continue;
+            };
+            let (Ok(row), Ok(last_cell)) = (last_ref.row(), last_ref.cell()) else {
+                continue;
+            };
+            if !row.wrap || last_cell.has_text || last_cell.wide != CellWide::Narrow {
+                continue;
+            }
+            let last_style = blank_style_from_grid_ref(&last_ref, &last_cell);
+            out.extend_from_slice(b"\x1b]8;;\x1b\\\x1b(B\x0f");
+            out.extend_from_slice(if last_cell.protected {
+                b"\x1b[1\"q"
+            } else {
+                b"\x1b[0\"q"
+            });
+            emit_sgr_vt(out, &last_style);
+            let _ = write!(out, "\x1b[{};{}H ", y + 1, cols);
+
+            let Some(next_ref) = self.grid_ref(GridPointTag::Active, 0, y + 1) else {
+                continue;
+            };
+            let Ok(next_cell) = next_ref.cell() else {
+                continue;
+            };
+            if next_cell.has_text || next_cell.wide == CellWide::Wide {
+                let end_x = if next_cell.wide == CellWide::Wide && cols > 1 {
+                    1
+                } else {
+                    0
+                };
+                if let Some(end_ref) = self.grid_ref(GridPointTag::Active, end_x, y + 1) {
+                    if let Ok(sel) = Selection::new(next_ref, end_ref, false) {
+                        if let Ok(vt_bytes) = self.format_selection(fmt_opts, &sel) {
+                            out.extend_from_slice(b"\x1b[0m\x1b]8;;\x1b\\\x1b(B\x0f");
+                            out.extend_from_slice(if next_cell.protected {
+                                b"\x1b[1\"q"
+                            } else {
+                                b"\x1b[0\"q"
+                            });
+                            out.extend_from_slice(&vt_bytes);
+                            out.extend_from_slice(b"\x1b]8;;\x1b\\");
+                        }
+                    }
+                }
+            } else {
+                let next_style = blank_style_from_grid_ref(&next_ref, &next_cell);
+                out.extend_from_slice(b"\x1b]8;;\x1b\\\x1b(B\x0f");
+                out.extend_from_slice(if next_cell.protected {
+                    b"\x1b[1\"q"
+                } else {
+                    b"\x1b[0\"q"
+                });
+                emit_sgr_vt(out, &next_style);
+                out.push(b' ');
+            }
+        }
+
+        out.extend_from_slice(b"\x1b[0\"q\x1b]8;;\x1b\\");
+        if custom_margins {
+            let _ = write!(out, "\x1b[{};{}r", scroll_top + 1, scroll_bottom + 1);
+        }
+        if origin_active {
+            out.extend_from_slice(b"\x1b[?6h");
+        }
     }
 
     fn format_pending_wrap_cell_at(
@@ -3244,6 +3392,24 @@ fn emit_saved_cursor_vt(
             b"\x1b[?6l"
         });
     }
+}
+
+fn blank_style_from_grid_ref(gref: &GridRef<'_>, cell: &CellInfo) -> Style {
+    let mut style = gref.style().unwrap_or_default();
+    match cell.content_tag {
+        CellContentTag::BgColorPalette => {
+            if let Some(idx) = cell.bg_palette {
+                style.bg = StyleColor::Palette(idx);
+            }
+        }
+        CellContentTag::BgColorRgb => {
+            if let Some(rgb) = cell.bg_rgb {
+                style.bg = StyleColor::Rgb(rgb);
+            }
+        }
+        _ => {}
+    }
+    style
 }
 
 fn emit_active_cursor_vt(
