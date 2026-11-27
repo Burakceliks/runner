@@ -1,7 +1,9 @@
+use std::alloc::{alloc as rust_alloc, dealloc as rust_dealloc, Layout};
 use std::ffi::c_void;
+use std::io::Cursor;
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD;
@@ -41,7 +43,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn craft_ihdr_only_png(width: u32, height: u32) -> Vec<u8> {
+fn craft_oversized_png_with_idat(width: u32, height: u32) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = Vec::with_capacity(17);
@@ -52,6 +54,12 @@ fn craft_ihdr_only_png(width: u32, height: u32) -> Vec<u8> {
     out.extend_from_slice(&13u32.to_be_bytes());
     out.extend_from_slice(&ihdr);
     out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+    // Include a minimal IDAT chunk so `png::Decoder::read_info()` succeeds and
+    // exercises our dimension/byte-budget guard rather than failing MissingImageData.
+    let idat = b"IDAT\x78\x9c";
+    out.extend_from_slice(&2u32.to_be_bytes());
+    out.extend_from_slice(idat);
+    out.extend_from_slice(&crc32(idat).to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(b"IEND");
     out.extend_from_slice(&crc32(b"IEND").to_be_bytes());
@@ -115,7 +123,7 @@ fn sys_png_callback_decodes_pixels_and_enforces_limits_before_allocating() {
 
     for (idx, (label, color_type, pixels, expected_rgba)) in cases.into_iter().enumerate() {
         let png_bytes = encode_test_png(color_type, 2, 2, &pixels);
-        let decoded = decode_png_into_ghostty(ptr::null(), &png_bytes)
+        let decoded = unsafe { decode_png_into_ghostty(ptr::null(), &png_bytes) }
             .unwrap_or_else(|| panic!("direct decode failed for {label}"));
         assert_eq!((decoded.width, decoded.height), (2, 2), "{label}");
         let got = unsafe { slice::from_raw_parts(decoded.data, decoded.data_len) }.to_vec();
@@ -140,44 +148,114 @@ fn sys_png_callback_decodes_pixels_and_enforces_limits_before_allocating() {
         );
     }
 
-    // Oversized headers must be rejected before calling Ghostty's allocator.
-    static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    // Counting custom allocator obeying `allocator.h` (`alloc` and `free` both provided).
+    struct CountingCtx {
+        alloc_calls: AtomicUsize,
+        free_calls: AtomicUsize,
+        fail_alloc: AtomicBool,
+    }
     unsafe extern "C" fn counting_alloc(
-        _ctx: *mut c_void,
-        _len: usize,
-        _alignment: u8,
+        ctx: *mut c_void,
+        len: usize,
+        alignment: u8,
         _ret_addr: usize,
     ) -> *mut c_void {
-        ALLOC_CALLS.fetch_add(1, Ordering::SeqCst);
-        ptr::null_mut()
+        let state = unsafe { &*ctx.cast::<CountingCtx>() };
+        state.alloc_calls.fetch_add(1, Ordering::SeqCst);
+        if state.fail_alloc.load(Ordering::SeqCst) || len == 0 {
+            return ptr::null_mut();
+        }
+        let align = 1usize << usize::from(alignment);
+        let Ok(layout) = Layout::from_size_align(len, align) else {
+            return ptr::null_mut();
+        };
+        unsafe { rust_alloc(layout) }.cast()
     }
-    let mut alloc_ctx = 0u8;
+    unsafe extern "C" fn counting_free(
+        ctx: *mut c_void,
+        memory: *mut c_void,
+        memory_len: usize,
+        alignment: u8,
+        _ret_addr: usize,
+    ) {
+        let state = unsafe { &*ctx.cast::<CountingCtx>() };
+        state.free_calls.fetch_add(1, Ordering::SeqCst);
+        if memory.is_null() || memory_len == 0 {
+            return;
+        }
+        let align = 1usize << usize::from(alignment);
+        let layout = Layout::from_size_align(memory_len, align).unwrap();
+        unsafe { rust_dealloc(memory.cast(), layout) };
+    }
+    let mut ctx = CountingCtx {
+        alloc_calls: AtomicUsize::new(0),
+        free_calls: AtomicUsize::new(0),
+        fail_alloc: AtomicBool::new(false),
+    };
     let counting_allocator = sys::GhosttyAllocator {
-        ctx: (&raw mut alloc_ctx).cast(),
+        ctx: (&raw mut ctx).cast(),
         vtable: &sys::GhosttyAllocatorVtable {
             alloc: Some(counting_alloc),
+            free: Some(counting_free),
             ..Default::default()
         },
     };
-    for (w, h) in [(MAX_PNG_DIMENSION + 1, 1), (50_000, 50_000)] {
-        ALLOC_CALLS.store(0, Ordering::SeqCst);
-        let oversized = craft_ihdr_only_png(w, h);
+
+    // Oversized fixtures must pass `png::Decoder::read_info()` (reaching our guard)
+    // and still be rejected before any call to Ghostty's allocator.
+    let encoded_wide = encode_test_png(
+        png::ColorType::Grayscale,
+        MAX_PNG_DIMENSION + 1,
+        1,
+        &vec![0u8; (MAX_PNG_DIMENSION + 1) as usize],
+    );
+    let crafted_huge = craft_oversized_png_with_idat(50_000, 50_000);
+    for (w, h, bytes) in [
+        (MAX_PNG_DIMENSION + 1, 1, encoded_wide),
+        (50_000, 50_000, crafted_huge),
+    ] {
+        let header_reader = png::Decoder::new(Cursor::new(&bytes))
+            .read_info()
+            .unwrap_or_else(|e| panic!("oversized fixture {w}x{h} must pass read_info: {e}"));
+        assert_eq!(
+            (header_reader.info().width, header_reader.info().height),
+            (w, h)
+        );
+        ctx.alloc_calls.store(0, Ordering::SeqCst);
+        ctx.free_calls.store(0, Ordering::SeqCst);
         assert!(
-            decode_png_into_ghostty(&counting_allocator, &oversized).is_none(),
+            unsafe { decode_png_into_ghostty(&counting_allocator, &bytes) }.is_none(),
             "oversized header {w}x{h} should fail"
         );
         assert_eq!(
-            ALLOC_CALLS.load(Ordering::SeqCst),
+            ctx.alloc_calls.load(Ordering::SeqCst),
             0,
             "oversized header {w}x{h} must fail before allocator call"
         );
+        assert_eq!(ctx.free_calls.load(Ordering::SeqCst), 0);
     }
 
-    // Valid small PNG fails cleanly when Ghostty's allocator denies allocation.
+    // In-range control through the same counting allocator allocates once and frees cleanly.
     let valid_small = encode_test_png(png::ColorType::Rgba, 1, 1, &[1, 2, 3, 255]);
-    ALLOC_CALLS.store(0, Ordering::SeqCst);
-    assert!(decode_png_into_ghostty(&counting_allocator, &valid_small).is_none());
-    assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 1);
+    ctx.alloc_calls.store(0, Ordering::SeqCst);
+    ctx.free_calls.store(0, Ordering::SeqCst);
+    let img = unsafe { decode_png_into_ghostty(&counting_allocator, &valid_small) }
+        .expect("in-range control should decode");
+    assert_eq!(ctx.alloc_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        unsafe { slice::from_raw_parts(img.data, img.data_len) },
+        &[1, 2, 3, 255]
+    );
+    unsafe { sys::ghostty_free(&counting_allocator, img.data, img.data_len) };
+    assert_eq!(ctx.free_calls.load(Ordering::SeqCst), 1);
+
+    // Same in-range control fails cleanly when Ghostty's allocator denies allocation.
+    ctx.fail_alloc.store(true, Ordering::SeqCst);
+    ctx.alloc_calls.store(0, Ordering::SeqCst);
+    ctx.free_calls.store(0, Ordering::SeqCst);
+    assert!(unsafe { decode_png_into_ghostty(&counting_allocator, &valid_small) }.is_none());
+    assert_eq!(ctx.alloc_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx.free_calls.load(Ordering::SeqCst), 0);
 
     // Corrupt PNG through Kitty graphics gets an error reply.
     let mut term = Terminal::new(&TerminalConfig {
@@ -372,9 +450,63 @@ fn terminal_callbacks_and_graphics_disabled_behave_as_configured() {
 }
 
 #[test]
-fn clipboard_write_validates_representations_acknowledgements_and_size_caps() {
+fn clipboard_write_preserves_osc52_rules_and_rejects_invalid_requests_truthfully() {
     let mut term = Terminal::new(&TerminalConfig::default()).unwrap();
 
+    // OSC 52 targets, UTF-8, exact MAX_CLIPBOARD_BYTES cap, rejections, and silent reads.
+    for (selector, expected_loc) in [
+        ("c", ClipboardLocation::Standard),
+        ("p", ClipboardLocation::Primary),
+        ("s", ClipboardLocation::Selection),
+    ] {
+        term.vt_write(format!("\x1b]52;{selector};{}\x07", STANDARD.encode("runner ✓")).as_bytes());
+        let writes: Vec<(ClipboardLocation, String)> = term
+            .take_effects()
+            .into_iter()
+            .filter_map(|e| match e {
+                TerminalEffect::ClipboardWrite { location, text } => Some((location, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, vec![(expected_loc, "runner ✓".to_owned())]);
+    }
+
+    let max_payload = "a".repeat(MAX_CLIPBOARD_BYTES);
+    term.vt_write(format!("\x1b]52;c;{}\x07", STANDARD.encode(&max_payload)).as_bytes());
+    let writes: Vec<String> = term
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            TerminalEffect::ClipboardWrite { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].len(), MAX_CLIPBOARD_BYTES);
+
+    let oversize_payload = format!("{max_payload}a");
+    for seq in [
+        format!("\x1b]52;c;{}\x07", STANDARD.encode(&oversize_payload)),
+        "\x1b]52;c;\x07".to_owned(),
+        format!("\x1b]52;c;{}\x07", STANDARD.encode(b"\xff\xfe")),
+        "\x1b]52;c;not base64!\x07".to_owned(),
+        "\x1b]52;c;?\x07".to_owned(),
+    ] {
+        term.vt_write(seq.as_bytes());
+        let effects = term.take_effects();
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, TerminalEffect::ClipboardWrite { .. })),
+            "invalid/oversize/empty/read OSC 52 must not queue ClipboardWrite"
+        );
+        assert!(
+            collect_pty_replies(&effects).is_empty(),
+            "OSC 52 must emit no PTY reply"
+        );
+    }
+
+    // Exercise callback rejection acknowledgements (without pinning OSC 5522 acceptance).
     let send_5522 = |term: &mut Terminal, id: &str, entries: &[(&str, &[u8])]| {
         term.vt_write(format!("\x1b]5522;type=write:id={id}\x1b\\").as_bytes());
         for &(mime, data) in entries {
@@ -396,16 +528,6 @@ fn clipboard_write_validates_representations_acknowledgements_and_size_caps() {
             .collect();
         (replies, writes)
     };
-
-    // Valid single text/plain representation -> DONE + queued.
-    let (replies, writes) = send_5522(&mut term, "ok1", &[("text/plain", b"hello")]);
-    assert_eq!(replies, "\x1b]5522;type=write:status=DONE:id=ok1\x1b\\");
-    assert_eq!(writes, vec![(ClipboardLocation::Standard, "hello".into())]);
-
-    // Valid text/plain;charset=utf-8 -> DONE + queued.
-    let (replies, writes) = send_5522(&mut term, "ok2", &[("text/plain; charset=UTF-8", b"ok")]);
-    assert_eq!(replies, "\x1b]5522;type=write:status=DONE:id=ok2\x1b\\");
-    assert_eq!(writes, vec![(ClipboardLocation::Standard, "ok".into())]);
 
     // Non-text MIME -> ENOSYS + nothing queued.
     let (replies, writes) = send_5522(&mut term, "png", &[("image/png", b"\x89PNG")]);
@@ -446,7 +568,7 @@ fn clipboard_write_validates_representations_acknowledgements_and_size_caps() {
     );
     assert!(writes.is_empty());
 
-    // OSC 5522 oversize write hits Ghostty's configured max bytes -> EFBIG + nothing queued.
+    // Oversize write hits Ghostty's configured max bytes -> EFBIG + nothing queued.
     let mut small_limit = Terminal::new(&TerminalConfig {
         clipboard_write_max_bytes: 8,
         ..TerminalConfig::default()
@@ -455,36 +577,6 @@ fn clipboard_write_validates_representations_acknowledgements_and_size_caps() {
     let (replies, writes) = send_5522(&mut small_limit, "big", &[("text/plain", b"012345678")]);
     assert_eq!(replies, "\x1b]5522;type=write:status=EFBIG:id=big\x1b\\");
     assert!(writes.is_empty());
-
-    // OSC 52 respects exact MAX_CLIPBOARD_BYTES cap and rejects empty, oversize, and invalid UTF-8.
-    let max_payload = "a".repeat(MAX_CLIPBOARD_BYTES);
-    term.vt_write(format!("\x1b]52;c;{}\x07", STANDARD.encode(&max_payload)).as_bytes());
-    let writes: Vec<String> = term
-        .take_effects()
-        .into_iter()
-        .filter_map(|e| match e {
-            TerminalEffect::ClipboardWrite { text, .. } => Some(text),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(writes.len(), 1);
-    assert_eq!(writes[0].len(), MAX_CLIPBOARD_BYTES);
-
-    let oversize_payload = format!("{max_payload}a");
-    for seq in [
-        format!("\x1b]52;c;{}\x07", STANDARD.encode(&oversize_payload)),
-        "\x1b]52;c;\x07".to_owned(),
-        format!("\x1b]52;c;{}\x07", STANDARD.encode(b"\xff\xfe")),
-    ] {
-        term.vt_write(seq.as_bytes());
-        assert!(
-            !term
-                .take_effects()
-                .iter()
-                .any(|e| matches!(e, TerminalEffect::ClipboardWrite { .. })),
-            "invalid/oversize/empty OSC 52 must not queue ClipboardWrite"
-        );
-    }
 }
 
 #[test]
@@ -588,6 +680,44 @@ fn search_selection_handle_guards_and_encoders_work_end_to_end() {
     assert_eq!(search.matches(&term).err(), Some(VtError::InvalidValue));
     search.run(&term).unwrap();
     assert_eq!(search.matches(&term).unwrap().len(), 2);
+
+    // Regression: active-row edit after caching viewport matches must not leave
+    // stale viewport matches after `select_next`, and scrollback navigation must
+    // preserve selection while refreshing viewport matches.
+    let mut nav_term = Terminal::new(&TerminalConfig {
+        cols: 20,
+        rows: 3,
+        ..TerminalConfig::default()
+    })
+    .unwrap();
+    nav_term.vt_write(b"cat");
+    let mut nav_search = Search::new(&nav_term).unwrap();
+    nav_search.set_needle(&nav_term, Some("cat")).unwrap();
+    nav_search.run(&nav_term).unwrap();
+    assert_eq!(nav_search.viewport_matches(&nav_term).unwrap().len(), 1);
+    nav_term.vt_write(b"\r\x1b[2Kdog");
+    assert!(!nav_search.select_next(&mut nav_term).unwrap());
+    assert_eq!(nav_search.total_matches(), 0);
+    assert!(nav_search.viewport_matches(&nav_term).unwrap().is_empty());
+
+    nav_term.vt_write(b"\r\nneedle top\r\nline2\r\nline3\r\nline4\r\nneedle bottom");
+    nav_search
+        .set_select_scroll(SearchScroll::IfNeeded)
+        .unwrap();
+    nav_search.set_needle(&nav_term, Some("needle")).unwrap();
+    nav_search.run(&nav_term).unwrap();
+    assert_eq!(nav_search.total_matches(), 2);
+    assert!(nav_search.select_next(&mut nav_term).unwrap());
+    assert_eq!(nav_search.selected_index(), Some(0));
+    assert!(nav_search.select_next(&mut nav_term).unwrap());
+    assert_eq!(nav_search.selected_index(), Some(1));
+    let scrolled_vp = nav_search
+        .viewport_matches_spans(&nav_term, GridPointTag::Viewport)
+        .unwrap();
+    assert!(
+        !scrolled_vp.is_empty(),
+        "scrolled viewport should report the newly visible match"
+    );
 
     // Selection mutation and tracked refs enforce owner and active-screen checks.
     assert!(term

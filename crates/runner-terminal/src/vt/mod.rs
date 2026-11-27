@@ -180,11 +180,19 @@ struct GhosttyAllocGuard {
 }
 
 impl GhosttyAllocGuard {
-    fn alloc(allocator: *const sys::GhosttyAllocator, len: usize) -> Option<Self> {
+    /// Allocate `len` bytes through Ghostty's `allocator` and zero-initialize
+    /// them before any `&mut [u8]` slice is created (`sys.h` returns
+    /// uninitialized memory).
+    ///
+    /// # Safety
+    /// `allocator` must be null (default allocator) or point to a valid
+    /// `GhosttyAllocator` satisfying `allocator.h`.
+    unsafe fn alloc_zeroed(allocator: *const sys::GhosttyAllocator, len: usize) -> Option<Self> {
         let ptr = unsafe { sys::ghostty_alloc(allocator, len) };
         if ptr.is_null() {
             return None;
         }
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
         Some(Self {
             allocator,
             ptr,
@@ -221,7 +229,7 @@ unsafe extern "C" fn sys_decode_png(
     }
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         let bytes = unsafe { slice::from_raw_parts(data, data_len) };
-        let image = decode_png_into_ghostty(allocator, bytes)?;
+        let image = unsafe { decode_png_into_ghostty(allocator, bytes) }?;
         unsafe { *out = image };
         Some(())
     }));
@@ -230,7 +238,12 @@ unsafe extern "C" fn sys_decode_png(
 
 /// Decode a PNG directly into memory allocated through Ghostty's `allocator`,
 /// enforcing Ghostty's pixel and byte budget before allocating any frame data.
-pub(crate) fn decode_png_into_ghostty(
+///
+/// # Safety
+/// `allocator` must be null (Ghostty's default allocator) or point to a valid
+/// `GhosttyAllocator` whose vtable satisfies `allocator.h` (`alloc` and `free`
+/// required).
+unsafe fn decode_png_into_ghostty(
     allocator: *const sys::GhosttyAllocator,
     bytes: &[u8],
 ) -> Option<sys::GhosttySysImage> {
@@ -265,9 +278,10 @@ pub(crate) fn decode_png_into_ghostty(
         return None;
     }
 
-    // Allocate the final RGBA buffer directly from Ghostty's (limited) allocator
-    // and decode + expand in place so no frame-sized Rust heap buffer is created.
-    let mut buf = GhosttyAllocGuard::alloc(allocator, rgba_len)?;
+    // Allocate the final RGBA buffer directly from Ghostty's (limited) allocator,
+    // zero-initializing before forming a mutable slice, and decode + expand in
+    // place so no frame-sized Rust heap buffer is created.
+    let mut buf = unsafe { GhosttyAllocGuard::alloc_zeroed(allocator, rgba_len) }?;
     let frame_info = reader
         .next_frame(&mut buf.as_slice_mut()[..output_size])
         .ok()?;
@@ -361,7 +375,13 @@ unsafe extern "C" fn sys_log(
     }));
 }
 
-pub(crate) fn take_ghostty_alloc(
+/// Copy and free a buffer allocated by Ghostty's default allocator.
+///
+/// # Safety
+/// On `GHOSTTY_SUCCESS`, `call` must either leave `*ptr` null / `*len == 0` or
+/// write a valid pointer and byte length allocated by Ghostty's default
+/// allocator (suitable for `slice::from_raw_parts` and `ghostty_free(NULL, ...)`).
+pub(super) unsafe fn take_ghostty_alloc(
     call: impl FnOnce(*mut *mut u8, *mut usize) -> sys::GhosttyResult,
 ) -> Result<Vec<u8>> {
     let mut ptr: *mut u8 = std::ptr::null_mut();

@@ -101,6 +101,7 @@ impl Search {
 
     pub(crate) fn run(&mut self, term: &Terminal) -> Result<()> {
         self.ensure_owner(term)?;
+        self.synced_gen = None;
         check(unsafe { sys::ghostty_search_run(self.raw) })?;
         self.synced_gen = Some(term.mutation_gen());
         Ok(())
@@ -108,6 +109,7 @@ impl Search {
 
     pub(crate) fn feed(&mut self, term: &Terminal) -> Result<()> {
         self.ensure_owner(term)?;
+        self.synced_gen = None;
         check(unsafe { sys::ghostty_search_feed(self.raw) })?;
         self.synced_gen = Some(term.mutation_gen());
         Ok(())
@@ -132,27 +134,35 @@ impl Search {
     }
 
     pub(crate) fn select_next(&mut self, term: &mut Terminal) -> Result<bool> {
-        self.ensure_owner(term)?;
-        let rc = unsafe { sys::ghostty_search_select_next(self.raw) };
-        term.bump_mutation_gen();
-        self.synced_gen = Some(term.mutation_gen());
-        match rc {
-            sys::GHOSTTY_SUCCESS => Ok(true),
-            sys::GHOSTTY_NO_VALUE => Ok(false),
-            other => Err(check(other).unwrap_err()),
-        }
+        self.select(term, sys::ghostty_search_select_next)
     }
 
     pub(crate) fn select_prev(&mut self, term: &mut Terminal) -> Result<bool> {
+        self.select(term, sys::ghostty_search_select_prev)
+    }
+
+    fn select(
+        &mut self,
+        term: &mut Terminal,
+        op: unsafe extern "C" fn(sys::GhosttySearch) -> sys::GhosttyResult,
+    ) -> Result<bool> {
         self.ensure_owner(term)?;
-        let rc = unsafe { sys::ghostty_search_select_prev(self.raw) };
+        self.synced_gen = None;
+        // Native select_* reconciles screens with `active_dirty = false` and may
+        // scroll after its internal feed, which can leave cached viewport matches
+        // stale after in-place active edits or viewport scrolling. Feed before
+        // and after navigation so both active-area and viewport results stay current.
+        check(unsafe { sys::ghostty_search_feed(self.raw) })?;
+        let rc = unsafe { op(self.raw) };
         term.bump_mutation_gen();
+        let selected = match rc {
+            sys::GHOSTTY_SUCCESS => true,
+            sys::GHOSTTY_NO_VALUE => false,
+            other => return Err(check(other).unwrap_err()),
+        };
+        check(unsafe { sys::ghostty_search_feed(self.raw) })?;
         self.synced_gen = Some(term.mutation_gen());
-        match rc {
-            sys::GHOSTTY_SUCCESS => Ok(true),
-            sys::GHOSTTY_NO_VALUE => Ok(false),
-            other => Err(check(other).unwrap_err()),
-        }
+        Ok(selected)
     }
 
     pub(crate) fn total_matches(&self) -> usize {
@@ -190,7 +200,7 @@ impl Search {
             )
         };
         match rc {
-            sys::GHOSTTY_SUCCESS => Ok(Some(term.wrap_selection(raw))),
+            sys::GHOSTTY_SUCCESS => Ok(Some(unsafe { term.wrap_selection(raw) })),
             sys::GHOSTTY_NO_VALUE => Ok(None),
             other => Err(check(other).unwrap_err()),
         }
@@ -270,7 +280,7 @@ impl Search {
                 buf.truncate(filled.len);
                 Ok(buf
                     .into_iter()
-                    .map(|raw| term.wrap_selection(raw))
+                    .map(|raw| unsafe { term.wrap_selection(raw) })
                     .collect())
             }
             other => Err(check(other).unwrap_err()),

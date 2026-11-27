@@ -217,7 +217,7 @@ pub(crate) enum StyleColor {
 
 impl StyleColor {
     #[inline]
-    pub(crate) fn from_raw(raw: sys::GhosttyStyleColor) -> Self {
+    pub(super) fn from_raw(raw: sys::GhosttyStyleColor) -> Self {
         match sys::GhosttyStyleColorTag::from(raw.tag) {
             sys::GHOSTTY_STYLE_COLOR_PALETTE => Self::Palette(unsafe { raw.value.palette }),
             sys::GHOSTTY_STYLE_COLOR_RGB => {
@@ -243,7 +243,7 @@ pub(crate) struct Style {
 
 impl Style {
     #[inline]
-    pub(crate) fn from_raw(raw: sys::GhosttyStyle) -> Self {
+    pub(super) fn from_raw(raw: sys::GhosttyStyle) -> Self {
         Self {
             fg: StyleColor::from_raw(raw.fg_color),
             bg: StyleColor::from_raw(raw.bg_color),
@@ -266,7 +266,7 @@ pub(crate) struct CellInfo {
 }
 
 impl CellInfo {
-    pub(crate) fn from_raw(raw: sys::GhosttyCell) -> Self {
+    pub(super) fn from_raw(raw: sys::GhosttyCell) -> Self {
         let mut codepoint: u32 = 0;
         let mut tag: sys::GhosttyCellContentTag = sys::GHOSTTY_CELL_CONTENT_CODEPOINT;
         let mut wide: sys::GhosttyCellWide = sys::GHOSTTY_CELL_WIDE_NARROW;
@@ -362,7 +362,7 @@ pub(crate) struct RowInfo {
 }
 
 impl RowInfo {
-    pub(crate) fn from_raw(raw: sys::GhosttyRow) -> Self {
+    pub(super) fn from_raw(raw: sys::GhosttyRow) -> Self {
         let mut wrap = false;
         let mut wrap_continuation = false;
         let mut grapheme = false;
@@ -950,7 +950,7 @@ impl Terminal {
     }
 
     #[inline]
-    pub(crate) fn raw(&self) -> sys::GhosttyTerminal {
+    pub(super) fn raw(&self) -> sys::GhosttyTerminal {
         self.raw
     }
 
@@ -969,8 +969,14 @@ impl Terminal {
         self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
+    /// Brand a raw `GhosttySelection` with this terminal's identity and active screen.
+    ///
+    /// # Safety
+    /// Both `raw.start` and `raw.end` must be valid, live, untracked
+    /// `GhosttyGridRef` snapshots from `self`'s currently active screen, with no
+    /// mutating terminal calls since they were produced.
     #[inline]
-    pub(super) fn wrap_selection(&self, raw: sys::GhosttySelection) -> Selection<'_> {
+    pub(super) unsafe fn wrap_selection(&self, raw: sys::GhosttySelection) -> Selection<'_> {
         Selection {
             raw,
             owner_id: self.id,
@@ -1494,15 +1500,19 @@ impl Terminal {
     }
 
     pub(crate) fn continuation(&self) -> Result<Vec<u8>> {
-        take_ghostty_alloc(|ptr, len| unsafe {
-            sys::ghostty_terminal_continuation_alloc(self.raw, ptr::null(), ptr, len)
-        })
+        unsafe {
+            take_ghostty_alloc(|ptr, len| {
+                sys::ghostty_terminal_continuation_alloc(self.raw, ptr::null(), ptr, len)
+            })
+        }
     }
 
     pub(crate) fn encode_snapshot(&self) -> Result<Vec<u8>> {
-        take_ghostty_alloc(|ptr, len| unsafe {
-            sys::ghostty_snapshot_encode_alloc(self.raw, ptr::null(), ptr, len)
-        })
+        unsafe {
+            take_ghostty_alloc(|ptr, len| {
+                sys::ghostty_snapshot_encode_alloc(self.raw, ptr::null(), ptr, len)
+            })
+        }
     }
 
     pub(crate) fn format(&self, opts: FormatOptions) -> Result<Vec<u8>> {
@@ -1578,9 +1588,11 @@ impl Terminal {
                 ))?;
             }
         }
-        take_ghostty_alloc(|ptr, len| unsafe {
-            sys::ghostty_formatter_format_alloc(fmt_handle, ptr::null(), ptr, len)
-        })
+        unsafe {
+            take_ghostty_alloc(|ptr, len| {
+                sys::ghostty_formatter_format_alloc(fmt_handle, ptr::null(), ptr, len)
+            })
+        }
     }
 
     pub(crate) fn grid_ref(&self, tag: GridPointTag, x: u16, y: u32) -> Option<GridRef<'_>> {
@@ -1803,7 +1815,7 @@ impl Terminal {
                 (&raw mut raw).cast(),
             )
         };
-        (rc == sys::GHOSTTY_SUCCESS).then(|| self.wrap_selection(raw))
+        (rc == sys::GHOSTTY_SUCCESS).then(|| unsafe { self.wrap_selection(raw) })
     }
 
     pub(crate) fn selection_span(
@@ -1845,7 +1857,7 @@ impl Terminal {
         let mut out = sys::GhosttySelection::default();
         let rc = unsafe { sys::ghostty_terminal_select_word(self.raw, &opts, &mut out) };
         match rc {
-            sys::GHOSTTY_SUCCESS => Ok(Some(self.wrap_selection(out))),
+            sys::GHOSTTY_SUCCESS => Ok(Some(unsafe { self.wrap_selection(out) })),
             sys::GHOSTTY_NO_VALUE => Ok(None),
             other => Err(check(other).unwrap_err()),
         }
@@ -1868,7 +1880,7 @@ impl Terminal {
         let mut out = sys::GhosttySelection::default();
         let rc = unsafe { sys::ghostty_terminal_select_line(self.raw, &opts, &mut out) };
         match rc {
-            sys::GHOSTTY_SUCCESS => Ok(Some(self.wrap_selection(out))),
+            sys::GHOSTTY_SUCCESS => Ok(Some(unsafe { self.wrap_selection(out) })),
             sys::GHOSTTY_NO_VALUE => Ok(None),
             other => Err(check(other).unwrap_err()),
         }
@@ -1877,7 +1889,7 @@ impl Terminal {
     pub(crate) fn select_all(&self) -> Option<Selection<'_>> {
         let mut out = sys::GhosttySelection::default();
         let rc = unsafe { sys::ghostty_terminal_select_all(self.raw, &mut out) };
-        (rc == sys::GHOSTTY_SUCCESS).then(|| self.wrap_selection(out))
+        (rc == sys::GHOSTTY_SUCCESS).then(|| unsafe { self.wrap_selection(out) })
     }
 
     pub(crate) fn selection_order(&self, selection: &Selection<'_>) -> Result<SelectionOrder> {
@@ -1904,7 +1916,7 @@ impl Terminal {
                 &mut out,
             )
         })?;
-        Ok(self.wrap_selection(out))
+        Ok(unsafe { self.wrap_selection(out) })
     }
 
     pub(crate) fn selection_contains(
