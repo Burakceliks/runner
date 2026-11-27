@@ -5229,6 +5229,11 @@ fn companion_vt_preserves_saved_pending_wrap_charsets_overline_and_primary_origi
             b"\x1b[?1049lZ",
         ),
         (
+            "cursor-wrap-park-irm",
+            b"12345678\x1b[?1049hALT\x1b[4h",
+            b"\x1b[2;2HX",
+        ),
+        (
             "primary-origin-after-alt",
             b"1234\x1b[2;3r\x1b[?6h\x1b[2;3H\x1b[?1049hALT",
             b"\x1b[?1049lZ",
@@ -5282,7 +5287,7 @@ fn companion_vt_preserves_saved_pending_wrap_charsets_overline_and_primary_origi
             reference.snapshot_state().active_grid.rows,
             "{name}: pre-follow cell attributes mismatch"
         );
-        if name == "cursor-wrap-park" {
+        if name == "cursor-wrap-park" || name == "cursor-wrap-park-irm" {
             let first = GridPoint::new(Line(0), Column(0));
             let last = GridPoint::new(Line(1), Column(2));
             assert_eq!(
@@ -5305,6 +5310,13 @@ fn companion_vt_preserves_saved_pending_wrap_charsets_overline_and_primary_origi
             model.visible_lines(),
             "{name}: post-follow lines mismatch"
         );
+        if name == "cursor-wrap-park-irm" {
+            assert_eq!(
+                remote.screen().visible_lines(),
+                vec!["", "AXLT", "", ""],
+                "IRM must remain active so mid-row insertion shifts existing cells"
+            );
+        }
         assert_eq!(
             remote.snapshot_state().active_grid.rows,
             reference.snapshot_state().active_grid.rows,

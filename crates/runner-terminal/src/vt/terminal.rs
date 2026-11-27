@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ghostty_vt_sys as sys;
 
 use super::render::RenderState;
-use super::{check, dec_mode, init_sys, take_ghostty_alloc, Result, VtError};
+use super::{ansi_mode, check, dec_mode, init_sys, take_ghostty_alloc, Result, VtError};
 use crate::palette::Rgb;
 use crate::screen::ScreenData;
 use crate::terminal::MAX_CLIPBOARD_BYTES;
@@ -1962,8 +1962,12 @@ impl Terminal {
             let need_wrap_fixup = self.has_blank_soft_wrap();
             if primary_meta.saved_cursor_present || need_wrap_fixup {
                 let wrap_off = !self.mode(dec_mode(7));
+                let insert_on = self.mode(ansi_mode(4));
                 if wrap_off {
                     bytes.extend_from_slice(b"\x1b[?7h");
+                }
+                if insert_on {
+                    bytes.extend_from_slice(b"\x1b[4l");
                 }
                 if need_wrap_fixup {
                     self.emit_blank_soft_wrap_fixups(
@@ -2001,6 +2005,9 @@ impl Terminal {
                     pending_cell.as_ref(),
                     primary_meta.saved_cursor_present,
                 );
+                if insert_on {
+                    bytes.extend_from_slice(b"\x1b[4h");
+                }
                 if wrap_off {
                     bytes.extend_from_slice(b"\x1b[?7l");
                 }
@@ -2127,8 +2134,12 @@ impl Terminal {
             let need_wrap_fixup = self.has_blank_soft_wrap();
             if alt.saved_cursor_present || need_wrap_fixup {
                 let wrap_off = !self.mode(dec_mode(7));
+                let insert_on = self.mode(ansi_mode(4));
                 if wrap_off {
                     out.extend_from_slice(b"\x1b[?7h");
+                }
+                if insert_on {
+                    out.extend_from_slice(b"\x1b[4l");
                 }
                 if need_wrap_fixup {
                     self.emit_blank_soft_wrap_fixups(
@@ -2164,6 +2175,9 @@ impl Terminal {
                     alt_pending.as_ref(),
                     alt.saved_cursor_present,
                 );
+                if insert_on {
+                    out.extend_from_slice(b"\x1b[4h");
+                }
                 if wrap_off {
                     out.extend_from_slice(b"\x1b[?7l");
                 }
@@ -2361,11 +2375,13 @@ impl Terminal {
         history: usize,
         extras: sys::GhosttyFormatterExtras,
     ) -> Result<Vec<u8>> {
-        // When DECAWM (mode 7) is disabled, formatting unwrapped lines with
-        // `EXTRA_MODES` emits `CSI ? 7 l` before the grid cells, preventing
-        // soft-wrapped rows from wrapping during replay. Format on a clone with
-        // DECAWM enabled and restore `CSI ? 7 l` at the end.
-        if (extras & sys::GHOSTTY_FORMATTER_EXTRA_MODES) != 0 && !self.mode(dec_mode(7)) {
+        // When DECAWM (mode 7) is disabled or IRM (ANSI mode 4) is enabled,
+        // `EXTRA_MODES` emits them before the grid cells and pending-wrap
+        // reprint, preventing soft wraps or shifting cells during replay.
+        // Format on a clone in replace+wrap mode and restore them at the end.
+        let wrap_off = !self.mode(dec_mode(7));
+        let insert_on = self.mode(ansi_mode(4));
+        if (extras & sys::GHOSTTY_FORMATTER_EXTRA_MODES) != 0 && (wrap_off || insert_on) {
             let decode_cfg = TerminalConfig {
                 cols: self.cols(),
                 rows: self.rows(),
@@ -2387,9 +2403,19 @@ impl Terminal {
                 },
                 &decode_cfg,
             )?;
-            let _ = clone.set_mode(dec_mode(7), true);
+            if wrap_off {
+                let _ = clone.set_mode(dec_mode(7), true);
+            }
+            if insert_on {
+                let _ = clone.set_mode(ansi_mode(4), false);
+            }
             let mut bytes = clone.format_active_screen_vt_inner(history, extras)?;
-            bytes.extend_from_slice(b"\x1b[?7l");
+            if insert_on {
+                bytes.extend_from_slice(b"\x1b[4h");
+            }
+            if wrap_off {
+                bytes.extend_from_slice(b"\x1b[?7l");
+            }
             return Ok(bytes);
         }
         self.format_active_screen_vt_inner(history, extras)
