@@ -307,15 +307,41 @@ impl RenderState {
                     )
                 };
                 let graphemes = if graphemes_len > 0 {
-                    grapheme_buf.resize(graphemes_len as usize, 0);
-                    unsafe {
+                    if grapheme_buf.len() < graphemes_len as usize {
+                        grapheme_buf.resize(graphemes_len as usize, 0);
+                    }
+                    let mut cp_buf = sys::GhosttyCodepointBuffer {
+                        ptr: grapheme_buf.as_mut_ptr(),
+                        cap: grapheme_buf.len(),
+                        len: 0,
+                    };
+                    let rc = unsafe {
                         sys::ghostty_render_state_row_cells_get(
                             self.row_cells,
                             sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
-                            grapheme_buf.as_mut_ptr().cast(),
-                        );
+                            (&raw mut cp_buf).cast(),
+                        )
+                    };
+                    match rc {
+                        sys::GHOSTTY_SUCCESS => {}
+                        sys::GHOSTTY_OUT_OF_SPACE => {
+                            grapheme_buf.resize(cp_buf.len, 0);
+                            cp_buf = sys::GhosttyCodepointBuffer {
+                                ptr: grapheme_buf.as_mut_ptr(),
+                                cap: grapheme_buf.len(),
+                                len: 0,
+                            };
+                            check(unsafe {
+                                sys::ghostty_render_state_row_cells_get(
+                                    self.row_cells,
+                                    sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                                    (&raw mut cp_buf).cast(),
+                                )
+                            })?;
+                        }
+                        other => return Err(check(other).unwrap_err()),
                     }
-                    grapheme_buf
+                    grapheme_buf[..cp_buf.len.min(grapheme_buf.len())]
                         .iter()
                         .copied()
                         .filter_map(char::from_u32)

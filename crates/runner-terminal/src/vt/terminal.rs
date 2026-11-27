@@ -1,21 +1,26 @@
 //! Safe `!Send`/`!Sync` wrapper around `GhosttyTerminal`, its callbacks,
 //! grid/selection APIs, binary snapshots and `GhosttyFormatter`.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::panic::{self, AssertUnwindSafe};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::slice;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ghostty_vt_sys as sys;
 
 use super::{check, init_sys, take_ghostty_alloc, Result, VtError};
 use crate::palette::Rgb;
+use crate::terminal::MAX_CLIPBOARD_BYTES;
 use crate::types::CursorShape;
 
 pub(crate) const DEFAULT_CONTINUATION_MAX_BYTES: usize = 64 * 1024;
 pub(crate) const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
+
+static NEXT_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ColorScheme {
@@ -107,8 +112,7 @@ pub(crate) enum TerminalEffect {
     PwdChanged(Vec<u8>),
     ClipboardWrite {
         location: ClipboardLocation,
-        text: Option<String>,
-        cleared: bool,
+        text: String,
     },
     ProgramStatus(RawProgramStatus),
     SemanticPrompt(SemanticPromptEvent),
@@ -123,6 +127,7 @@ pub(crate) struct TerminalConfig {
     pub(crate) scrollback_lines: usize,
     pub(crate) continuation_max_bytes: usize,
     pub(crate) kitty_image_storage_limit: u64,
+    pub(crate) clipboard_write_max_bytes: usize,
     pub(crate) color_scheme: ColorScheme,
     pub(crate) cell_size_px: (u32, u32),
     /// Install query/effect callbacks (`WRITE_PTY`, `COLOR_SCHEME`, `SIZE`,
@@ -142,6 +147,7 @@ impl Default for TerminalConfig {
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
             kitty_image_storage_limit: 0,
+            clipboard_write_max_bytes: MAX_CLIPBOARD_BYTES,
             color_scheme: ColorScheme::Dark,
             cell_size_px: (0, 0),
             enable_host_callbacks: true,
@@ -212,7 +218,7 @@ pub(crate) enum StyleColor {
 impl StyleColor {
     #[inline]
     pub(crate) fn from_raw(raw: sys::GhosttyStyleColor) -> Self {
-        match raw.tag as u32 {
+        match sys::GhosttyStyleColorTag::from(raw.tag) {
             sys::GHOSTTY_STYLE_COLOR_PALETTE => Self::Palette(unsafe { raw.value.palette }),
             sys::GHOSTTY_STYLE_COLOR_RGB => {
                 let rgb = unsafe { raw.value.rgb };
@@ -393,13 +399,17 @@ impl RowInfo {
 
 /// Untracked snapshot reference to a single cell in a terminal's active screen.
 ///
-/// Only valid while the terminal is not mutated.
+/// Borrows `&'a Terminal` so no mutating call (`&mut Terminal`) or drop can
+/// invalidate its backing page pointer while this reference exists.
 #[derive(Clone, Copy)]
-pub(crate) struct GridRef {
-    pub(crate) raw: sys::GhosttyGridRef,
+pub(crate) struct GridRef<'a> {
+    raw: sys::GhosttyGridRef,
+    owner_id: u64,
+    screen: ActiveScreen,
+    _term: PhantomData<&'a Terminal>,
 }
 
-impl GridRef {
+impl<'a> GridRef<'a> {
     pub(crate) fn cell(&self) -> Result<CellInfo> {
         let mut raw: sys::GhosttyCell = 0;
         check(unsafe { sys::ghostty_grid_ref_cell(&self.raw, &mut raw) })?;
@@ -477,6 +487,8 @@ impl GridRef {
 /// Owned tracked reference that follows a cell across scrollback and reflow.
 pub(crate) struct TrackedGridRef {
     raw: sys::GhosttyTrackedGridRef,
+    owner_id: u64,
+    screen: ActiveScreen,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -492,14 +504,40 @@ impl TrackedGridRef {
     }
 
     pub(crate) fn set(&mut self, term: &Terminal, tag: GridPointTag, x: u16, y: u32) -> Result<()> {
+        if self.owner_id != term.id {
+            return Err(VtError::InvalidValue);
+        }
         let pt = make_point(tag, x, y);
-        check(unsafe { sys::ghostty_tracked_grid_ref_set(self.raw, term.raw, pt) })
+        check(unsafe { sys::ghostty_tracked_grid_ref_set(self.raw, term.raw, pt) })?;
+        self.screen = term.active_screen();
+        Ok(())
     }
 
-    pub(crate) fn snapshot(&self) -> Option<GridRef> {
+    /// Snapshot into an untracked `GridRef<'a>` tied to `&'a Terminal`.
+    ///
+    /// Returns `Err(VtError::InvalidValue)` if `term` is not the originating
+    /// terminal, and `Ok(None)` if the tracked cell was evicted or belongs to
+    /// the inactive screen (primary vs alternate).
+    pub(crate) fn snapshot<'a>(&self, term: &'a Terminal) -> Result<Option<GridRef<'a>>> {
+        if self.owner_id != term.id {
+            return Err(VtError::InvalidValue);
+        }
+        let active = term.active_screen();
+        if self.screen != active {
+            return Ok(None);
+        }
         let mut raw = sys::GhosttyGridRef::default();
         let rc = unsafe { sys::ghostty_tracked_grid_ref_snapshot(self.raw, &mut raw) };
-        (rc == sys::GHOSTTY_SUCCESS).then_some(GridRef { raw })
+        match rc {
+            sys::GHOSTTY_SUCCESS => Ok(Some(GridRef {
+                raw,
+                owner_id: term.id,
+                screen: active,
+                _term: PhantomData,
+            })),
+            sys::GHOSTTY_NO_VALUE => Ok(None),
+            other => Err(check(other).unwrap_err()),
+        }
     }
 }
 
@@ -509,30 +547,59 @@ impl Drop for TrackedGridRef {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct RawSelection {
-    pub(crate) raw: sys::GhosttySelection,
+/// Owned coordinate endpoints of a selection in a specific `GridPointTag` space.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SelectionSpan {
+    pub(crate) start: (u16, u32),
+    pub(crate) end: (u16, u32),
+    pub(crate) rectangle: bool,
 }
 
-impl RawSelection {
-    pub(crate) fn new(start: GridRef, end: GridRef, rectangle: bool) -> Self {
-        Self {
+/// Untracked selection snapshot borrowing `&'a Terminal`.
+///
+/// Cannot outlive `&'a Terminal`, coexist with `&mut Terminal`, or be passed to
+/// a different terminal or screen.
+#[derive(Clone, Copy)]
+pub(crate) struct Selection<'a> {
+    raw: sys::GhosttySelection,
+    owner_id: u64,
+    screen: ActiveScreen,
+    _term: PhantomData<&'a Terminal>,
+}
+
+impl<'a> Selection<'a> {
+    pub(crate) fn new(start: GridRef<'a>, end: GridRef<'a>, rectangle: bool) -> Result<Self> {
+        if start.owner_id != end.owner_id || start.screen != end.screen {
+            return Err(VtError::InvalidValue);
+        }
+        Ok(Self {
             raw: sys::GhosttySelection {
                 start: start.raw,
                 end: end.raw,
                 rectangle,
             },
-        }
+            owner_id: start.owner_id,
+            screen: start.screen,
+            _term: PhantomData,
+        })
     }
 
-    pub(crate) fn start(&self) -> GridRef {
+    pub(crate) fn start(&self) -> GridRef<'a> {
         GridRef {
             raw: self.raw.start,
+            owner_id: self.owner_id,
+            screen: self.screen,
+            _term: PhantomData,
         }
     }
 
-    pub(crate) fn end(&self) -> GridRef {
-        GridRef { raw: self.raw.end }
+    pub(crate) fn end(&self) -> GridRef<'a> {
+        GridRef {
+            raw: self.raw.end,
+            owner_id: self.owner_id,
+            screen: self.screen,
+            _term: PhantomData,
+        }
     }
 
     pub(crate) fn rectangle(&self) -> bool {
@@ -606,13 +673,12 @@ pub(crate) enum FormatKind {
     Html,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct FormatOptions {
     pub(crate) kind: FormatKind,
     pub(crate) unwrap: bool,
     pub(crate) trim: bool,
-    pub(crate) extras: u32,
-    pub(crate) selection: Option<RawSelection>,
+    pub(crate) extras: sys::GhosttyFormatterExtras,
 }
 
 impl Default for FormatOptions {
@@ -622,7 +688,6 @@ impl Default for FormatOptions {
             unwrap: false,
             trim: true,
             extras: sys::GHOSTTY_FORMATTER_EXTRAS_NONE,
-            selection: None,
         }
     }
 }
@@ -650,12 +715,19 @@ struct EffectInbox {
     effects: Vec<TerminalEffect>,
     color_scheme: ColorScheme,
     cell_size_px: (u32, u32),
+    max_clipboard_bytes: usize,
 }
 
 /// Single-owner `!Send`/`!Sync` terminal state backed by `libghostty-vt`.
 pub(crate) struct Terminal {
+    id: u64,
+    mutation_gen: u64,
     raw: sys::GhosttyTerminal,
-    inbox: Box<EffectInbox>,
+    /// Heap-allocated `UnsafeCell<EffectInbox>` registered as `GhosttyTerminal`'s
+    /// `userdata`. Owned via raw pointer (never `Box`) so no `noalias` unique
+    /// pointer conflicts with reentrant C callback access. Freed in `Drop`
+    /// strictly after `ghostty_terminal_free(self.raw)`.
+    inbox: NonNull<UnsafeCell<EffectInbox>>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -671,15 +743,7 @@ impl Terminal {
                 config.rows.max(1),
             )
         })?;
-        let mut term = Self {
-            raw,
-            inbox: Box::new(EffectInbox {
-                effects: Vec::new(),
-                color_scheme: config.color_scheme,
-                cell_size_px: config.cell_size_px,
-            }),
-            _not_send_sync: PhantomData,
-        };
+        let mut term = Self::from_raw(raw, config);
         term.configure_instance(config)?;
         Ok(term)
     }
@@ -736,23 +800,33 @@ impl Terminal {
             return Err(VtError::InvalidValue);
         }
 
-        let mut term = Self {
-            raw,
-            inbox: Box::new(EffectInbox {
-                effects: Vec::new(),
-                color_scheme: config.color_scheme,
-                cell_size_px: config.cell_size_px,
-            }),
-            _not_send_sync: PhantomData,
-        };
+        let mut term = Self::from_raw(raw, config);
         term.configure_after_decode(config)?;
         Ok(term)
+    }
+
+    fn from_raw(raw: sys::GhosttyTerminal, config: &TerminalConfig) -> Self {
+        let inbox = NonNull::new(Box::into_raw(Box::new(UnsafeCell::new(EffectInbox {
+            effects: Vec::new(),
+            color_scheme: config.color_scheme,
+            cell_size_px: config.cell_size_px,
+            max_clipboard_bytes: config.clipboard_write_max_bytes,
+        }))))
+        .expect("Box::into_raw returned null");
+        Self {
+            id: NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed),
+            mutation_gen: 0,
+            raw,
+            inbox,
+            _not_send_sync: PhantomData,
+        }
     }
 
     fn configure_instance(&mut self, config: &TerminalConfig) -> Result<()> {
         self.set_scrollback_lines(config.scrollback_lines)?;
         self.set_continuation_max_bytes(config.continuation_max_bytes)?;
         self.set_kitty_image_storage_limit(config.kitty_image_storage_limit)?;
+        self.set_clipboard_write_max_bytes(config.clipboard_write_max_bytes)?;
         self.install_callbacks(config)?;
         Ok(())
     }
@@ -760,17 +834,18 @@ impl Terminal {
     fn configure_after_decode(&mut self, config: &TerminalConfig) -> Result<()> {
         self.set_scrollback_lines(config.scrollback_lines)?;
         self.set_kitty_image_storage_limit(config.kitty_image_storage_limit)?;
+        self.set_clipboard_write_max_bytes(config.clipboard_write_max_bytes)?;
         self.install_callbacks(config)?;
         Ok(())
     }
 
     fn install_callbacks(&mut self, config: &TerminalConfig) -> Result<()> {
-        let ud: *const EffectInbox = &*self.inbox;
+        let ud: *mut c_void = self.inbox.as_ptr().cast();
         unsafe {
             check(sys::ghostty_terminal_set(
                 self.raw,
                 sys::GHOSTTY_TERMINAL_OPT_USERDATA,
-                ud.cast(),
+                ud,
             ))?;
             if config.enable_render_hold {
                 let cb: unsafe extern "C" fn(sys::GhosttyTerminal, *mut c_void, bool) =
@@ -879,14 +954,54 @@ impl Terminal {
         self.raw
     }
 
+    #[inline]
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline]
+    pub(super) fn mutation_gen(&self) -> u64 {
+        self.mutation_gen
+    }
+
+    #[inline]
+    pub(super) fn bump_mutation_gen(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) fn wrap_selection(&self, raw: sys::GhosttySelection) -> Selection<'_> {
+        Selection {
+            raw,
+            owner_id: self.id,
+            screen: self.active_screen(),
+            _term: PhantomData,
+        }
+    }
+
+    fn verify_grid_ref(&self, grid_ref: &GridRef<'_>) -> Result<()> {
+        if grid_ref.owner_id != self.id || grid_ref.screen != self.active_screen() {
+            return Err(VtError::InvalidValue);
+        }
+        Ok(())
+    }
+
+    fn verify_selection(&self, selection: &Selection<'_>) -> Result<()> {
+        if selection.owner_id != self.id || selection.screen != self.active_screen() {
+            return Err(VtError::InvalidValue);
+        }
+        Ok(())
+    }
+
     pub(crate) fn vt_write(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
+            self.bump_mutation_gen();
             unsafe { sys::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len()) };
         }
     }
 
     pub(crate) fn take_effects(&mut self) -> Vec<TerminalEffect> {
-        std::mem::take(&mut self.inbox.effects)
+        unsafe { std::mem::take(&mut (*self.inbox.as_ref().get()).effects) }
     }
 
     pub(crate) fn resize(
@@ -896,7 +1011,10 @@ impl Terminal {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> Result<()> {
-        self.inbox.cell_size_px = (cell_width_px, cell_height_px);
+        unsafe {
+            (*self.inbox.as_ref().get()).cell_size_px = (cell_width_px, cell_height_px);
+        }
+        self.bump_mutation_gen();
         check(unsafe {
             sys::ghostty_terminal_resize(
                 self.raw,
@@ -909,10 +1027,12 @@ impl Terminal {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.bump_mutation_gen();
         unsafe { sys::ghostty_terminal_reset(self.raw) };
     }
 
     pub(crate) fn scroll_viewport(&mut self, action: ScrollViewport) -> Result<()> {
+        self.bump_mutation_gen();
         let raw = match action {
             ScrollViewport::Top => sys::GhosttyTerminalScrollViewport {
                 tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP,
@@ -939,6 +1059,7 @@ impl Terminal {
     }
 
     pub(crate) fn set_scrollback_lines(&mut self, lines: usize) -> Result<()> {
+        self.bump_mutation_gen();
         let unlimited_bytes: usize = usize::MAX;
         unsafe {
             check(sys::ghostty_terminal_set(
@@ -975,16 +1096,33 @@ impl Terminal {
         })
     }
 
+    pub(crate) fn set_clipboard_write_max_bytes(&mut self, max_bytes: usize) -> Result<()> {
+        unsafe {
+            (*self.inbox.as_ref().get()).max_clipboard_bytes = max_bytes;
+        }
+        check(unsafe {
+            sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
+                (&raw const max_bytes).cast(),
+            )
+        })
+    }
+
     pub(crate) fn set_color_scheme(&mut self, scheme: ColorScheme) {
-        self.inbox.color_scheme = scheme;
+        unsafe {
+            (*self.inbox.as_ref().get()).color_scheme = scheme;
+        }
     }
 
     pub(crate) fn color_scheme(&self) -> ColorScheme {
-        self.inbox.color_scheme
+        unsafe { (*self.inbox.as_ref().get()).color_scheme }
     }
 
     pub(crate) fn set_cell_size_px(&mut self, width: u32, height: u32) {
-        self.inbox.cell_size_px = (width, height);
+        unsafe {
+            (*self.inbox.as_ref().get()).cell_size_px = (width, height);
+        }
     }
 
     pub(crate) fn set_default_colors(
@@ -1368,6 +1506,30 @@ impl Terminal {
     }
 
     pub(crate) fn format(&self, opts: FormatOptions) -> Result<Vec<u8>> {
+        self.format_raw(opts, None)
+    }
+
+    pub(crate) fn format_selection(
+        &self,
+        opts: FormatOptions,
+        selection: &Selection<'_>,
+    ) -> Result<Vec<u8>> {
+        self.verify_selection(selection)?;
+        self.format_raw(opts, Some(&selection.raw))
+    }
+
+    pub(crate) fn format_active_selection(&self, opts: FormatOptions) -> Result<Option<Vec<u8>>> {
+        let Some(selection) = self.selection() else {
+            return Ok(None);
+        };
+        self.format_raw(opts, Some(&selection.raw)).map(Some)
+    }
+
+    fn format_raw(
+        &self,
+        opts: FormatOptions,
+        selection: Option<&sys::GhosttySelection>,
+    ) -> Result<Vec<u8>> {
         let mut fmt_handle: sys::GhosttyFormatter = ptr::null_mut();
         check(unsafe {
             sys::ghostty_formatter_terminal_new(ptr::null(), &mut fmt_handle, self.raw)
@@ -1408,11 +1570,11 @@ impl Terminal {
                     (&raw const opts.extras).cast(),
                 ))?;
             }
-            if let Some(sel) = opts.selection {
+            if let Some(sel) = selection {
                 check(sys::ghostty_formatter_set(
                     fmt_handle,
                     sys::GHOSTTY_FORMATTER_OPT_SELECTION,
-                    (&raw const sel.raw).cast(),
+                    (sel as *const sys::GhosttySelection).cast(),
                 ))?;
             }
         }
@@ -1421,11 +1583,16 @@ impl Terminal {
         })
     }
 
-    pub(crate) fn grid_ref(&self, tag: GridPointTag, x: u16, y: u32) -> Option<GridRef> {
+    pub(crate) fn grid_ref(&self, tag: GridPointTag, x: u16, y: u32) -> Option<GridRef<'_>> {
         let pt = make_point(tag, x, y);
         let mut out = sys::GhosttyGridRef::default();
         let rc = unsafe { sys::ghostty_terminal_grid_ref(self.raw, pt, &mut out) };
-        (rc == sys::GHOSTTY_SUCCESS).then_some(GridRef { raw: out })
+        (rc == sys::GHOSTTY_SUCCESS).then(|| GridRef {
+            raw: out,
+            owner_id: self.id,
+            screen: self.active_screen(),
+            _term: PhantomData,
+        })
     }
 
     pub(crate) fn track_grid_ref(
@@ -1439,15 +1606,18 @@ impl Terminal {
         check(unsafe { sys::ghostty_terminal_grid_ref_track(self.raw, pt, &mut raw) })?;
         Ok(TrackedGridRef {
             raw,
+            owner_id: self.id,
+            screen: self.active_screen(),
             _not_send_sync: PhantomData,
         })
     }
 
     pub(crate) fn point_from_grid_ref(
         &self,
-        grid_ref: &GridRef,
+        grid_ref: &GridRef<'_>,
         tag: GridPointTag,
-    ) -> Option<(u16, u32)> {
+    ) -> Result<Option<(u16, u32)>> {
+        self.verify_grid_ref(grid_ref)?;
         let mut coord = sys::GhosttyPointCoordinate::default();
         let rc = unsafe {
             sys::ghostty_terminal_point_from_grid_ref(
@@ -1457,19 +1627,174 @@ impl Terminal {
                 &mut coord,
             )
         };
-        (rc == sys::GHOSTTY_SUCCESS).then_some((coord.x, coord.y))
+        match rc {
+            sys::GHOSTTY_SUCCESS => Ok(Some((coord.x, coord.y))),
+            sys::GHOSTTY_NO_VALUE => Ok(None),
+            other => Err(check(other).unwrap_err()),
+        }
     }
 
-    pub(crate) fn set_selection(&mut self, selection: Option<RawSelection>) -> Result<()> {
-        let ptr = selection
-            .as_ref()
-            .map_or(ptr::null(), |sel| (&raw const sel.raw).cast());
+    pub(crate) fn clear_selection(&mut self) -> Result<()> {
+        self.bump_mutation_gen();
         check(unsafe {
-            sys::ghostty_terminal_set(self.raw, sys::GHOSTTY_TERMINAL_OPT_SELECTION, ptr)
+            sys::ghostty_terminal_set(self.raw, sys::GHOSTTY_TERMINAL_OPT_SELECTION, ptr::null())
         })
     }
 
-    pub(crate) fn selection(&self) -> Option<RawSelection> {
+    pub(crate) fn set_selection_points(
+        &mut self,
+        tag: GridPointTag,
+        start: (u16, u32),
+        end: (u16, u32),
+        rectangle: bool,
+    ) -> Result<()> {
+        let mut start_ref = sys::GhosttyGridRef::default();
+        let mut end_ref = sys::GhosttyGridRef::default();
+        check(unsafe {
+            sys::ghostty_terminal_grid_ref(
+                self.raw,
+                make_point(tag, start.0, start.1),
+                &mut start_ref,
+            )
+        })?;
+        check(unsafe {
+            sys::ghostty_terminal_grid_ref(self.raw, make_point(tag, end.0, end.1), &mut end_ref)
+        })?;
+        let sel = sys::GhosttySelection {
+            start: start_ref,
+            end: end_ref,
+            rectangle,
+        };
+        self.bump_mutation_gen();
+        check(unsafe {
+            sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_SELECTION,
+                (&raw const sel).cast(),
+            )
+        })
+    }
+
+    pub(crate) fn select_and_set_word(
+        &mut self,
+        tag: GridPointTag,
+        x: u16,
+        y: u32,
+        boundaries: Option<&[u32]>,
+    ) -> Result<bool> {
+        let mut grid_ref = sys::GhosttyGridRef::default();
+        if unsafe { sys::ghostty_terminal_grid_ref(self.raw, make_point(tag, x, y), &mut grid_ref) }
+            != sys::GHOSTTY_SUCCESS
+        {
+            return Ok(false);
+        }
+        let opts = sys::GhosttyTerminalSelectWordOptions {
+            size: size_of::<sys::GhosttyTerminalSelectWordOptions>(),
+            ref_: grid_ref,
+            boundary_codepoints: boundaries.map_or(ptr::null(), |s| s.as_ptr()),
+            boundary_codepoints_len: boundaries.map_or(0, <[u32]>::len),
+        };
+        let mut sel = sys::GhosttySelection::default();
+        let rc = unsafe { sys::ghostty_terminal_select_word(self.raw, &opts, &mut sel) };
+        if rc == sys::GHOSTTY_NO_VALUE {
+            return Ok(false);
+        }
+        check(rc)?;
+        self.bump_mutation_gen();
+        check(unsafe {
+            sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_SELECTION,
+                (&raw const sel).cast(),
+            )
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn select_and_set_line(
+        &mut self,
+        tag: GridPointTag,
+        x: u16,
+        y: u32,
+        whitespace: Option<&[u32]>,
+        semantic_prompt_boundary: bool,
+    ) -> Result<bool> {
+        let mut grid_ref = sys::GhosttyGridRef::default();
+        if unsafe { sys::ghostty_terminal_grid_ref(self.raw, make_point(tag, x, y), &mut grid_ref) }
+            != sys::GHOSTTY_SUCCESS
+        {
+            return Ok(false);
+        }
+        let opts = sys::GhosttyTerminalSelectLineOptions {
+            size: size_of::<sys::GhosttyTerminalSelectLineOptions>(),
+            ref_: grid_ref,
+            whitespace: whitespace.map_or(ptr::null(), |s| s.as_ptr()),
+            whitespace_len: whitespace.map_or(0, <[u32]>::len),
+            semantic_prompt_boundary,
+        };
+        let mut sel = sys::GhosttySelection::default();
+        let rc = unsafe { sys::ghostty_terminal_select_line(self.raw, &opts, &mut sel) };
+        if rc == sys::GHOSTTY_NO_VALUE {
+            return Ok(false);
+        }
+        check(rc)?;
+        self.bump_mutation_gen();
+        check(unsafe {
+            sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_SELECTION,
+                (&raw const sel).cast(),
+            )
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn select_and_set_all(&mut self) -> Result<bool> {
+        let mut sel = sys::GhosttySelection::default();
+        let rc = unsafe { sys::ghostty_terminal_select_all(self.raw, &mut sel) };
+        if rc == sys::GHOSTTY_NO_VALUE {
+            return Ok(false);
+        }
+        check(rc)?;
+        self.bump_mutation_gen();
+        check(unsafe {
+            sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_SELECTION,
+                (&raw const sel).cast(),
+            )
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn adjust_active_selection(&mut self, adjust: SelectionAdjust) -> Result<bool> {
+        let mut sel = sys::GhosttySelection::default();
+        let rc = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_SELECTION,
+                (&raw mut sel).cast(),
+            )
+        };
+        if rc == sys::GHOSTTY_NO_VALUE {
+            return Ok(false);
+        }
+        check(rc)?;
+        check(unsafe {
+            sys::ghostty_terminal_selection_adjust(self.raw, &mut sel, adjust.to_raw())
+        })?;
+        self.bump_mutation_gen();
+        check(unsafe {
+            sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_SELECTION,
+                (&raw const sel).cast(),
+            )
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn selection(&self) -> Option<Selection<'_>> {
         let mut raw = sys::GhosttySelection::default();
         let rc = unsafe {
             sys::ghostty_terminal_get(
@@ -1478,14 +1803,39 @@ impl Terminal {
                 (&raw mut raw).cast(),
             )
         };
-        (rc == sys::GHOSTTY_SUCCESS).then_some(RawSelection { raw })
+        (rc == sys::GHOSTTY_SUCCESS).then(|| self.wrap_selection(raw))
     }
 
-    pub(crate) fn select_word(
+    pub(crate) fn selection_span(
         &self,
-        grid_ref: GridRef,
+        selection: &Selection<'_>,
+        tag: GridPointTag,
+    ) -> Result<Option<SelectionSpan>> {
+        self.verify_selection(selection)?;
+        let Some(start) = self.point_from_grid_ref(&selection.start(), tag)? else {
+            return Ok(None);
+        };
+        let Some(end) = self.point_from_grid_ref(&selection.end(), tag)? else {
+            return Ok(None);
+        };
+        Ok(Some(SelectionSpan {
+            start,
+            end,
+            rectangle: selection.rectangle(),
+        }))
+    }
+
+    pub(crate) fn active_selection_span(&self, tag: GridPointTag) -> Option<SelectionSpan> {
+        let sel = self.selection()?;
+        self.selection_span(&sel, tag).ok().flatten()
+    }
+
+    pub(crate) fn select_word<'a>(
+        &'a self,
+        grid_ref: GridRef<'a>,
         boundaries: Option<&[u32]>,
-    ) -> Option<RawSelection> {
+    ) -> Result<Option<Selection<'a>>> {
+        self.verify_grid_ref(&grid_ref)?;
         let opts = sys::GhosttyTerminalSelectWordOptions {
             size: size_of::<sys::GhosttyTerminalSelectWordOptions>(),
             ref_: grid_ref.raw,
@@ -1494,15 +1844,20 @@ impl Terminal {
         };
         let mut out = sys::GhosttySelection::default();
         let rc = unsafe { sys::ghostty_terminal_select_word(self.raw, &opts, &mut out) };
-        (rc == sys::GHOSTTY_SUCCESS).then_some(RawSelection { raw: out })
+        match rc {
+            sys::GHOSTTY_SUCCESS => Ok(Some(self.wrap_selection(out))),
+            sys::GHOSTTY_NO_VALUE => Ok(None),
+            other => Err(check(other).unwrap_err()),
+        }
     }
 
-    pub(crate) fn select_line(
-        &self,
-        grid_ref: GridRef,
+    pub(crate) fn select_line<'a>(
+        &'a self,
+        grid_ref: GridRef<'a>,
         whitespace: Option<&[u32]>,
         semantic_prompt_boundary: bool,
-    ) -> Option<RawSelection> {
+    ) -> Result<Option<Selection<'a>>> {
+        self.verify_grid_ref(&grid_ref)?;
         let opts = sys::GhosttyTerminalSelectLineOptions {
             size: size_of::<sys::GhosttyTerminalSelectLineOptions>(),
             ref_: grid_ref.raw,
@@ -1512,59 +1867,68 @@ impl Terminal {
         };
         let mut out = sys::GhosttySelection::default();
         let rc = unsafe { sys::ghostty_terminal_select_line(self.raw, &opts, &mut out) };
-        (rc == sys::GHOSTTY_SUCCESS).then_some(RawSelection { raw: out })
+        match rc {
+            sys::GHOSTTY_SUCCESS => Ok(Some(self.wrap_selection(out))),
+            sys::GHOSTTY_NO_VALUE => Ok(None),
+            other => Err(check(other).unwrap_err()),
+        }
     }
 
-    pub(crate) fn select_all(&self) -> Option<RawSelection> {
+    pub(crate) fn select_all(&self) -> Option<Selection<'_>> {
         let mut out = sys::GhosttySelection::default();
         let rc = unsafe { sys::ghostty_terminal_select_all(self.raw, &mut out) };
-        (rc == sys::GHOSTTY_SUCCESS).then_some(RawSelection { raw: out })
+        (rc == sys::GHOSTTY_SUCCESS).then(|| self.wrap_selection(out))
     }
 
-    pub(crate) fn selection_order(&self, selection: &RawSelection) -> Option<SelectionOrder> {
+    pub(crate) fn selection_order(&self, selection: &Selection<'_>) -> Result<SelectionOrder> {
+        self.verify_selection(selection)?;
         let mut out = sys::GHOSTTY_SELECTION_ORDER_FORWARD;
-        let rc =
-            unsafe { sys::ghostty_terminal_selection_order(self.raw, &selection.raw, &mut out) };
-        (rc == sys::GHOSTTY_SUCCESS).then(|| SelectionOrder::from_raw(out))
+        check(unsafe {
+            sys::ghostty_terminal_selection_order(self.raw, &selection.raw, &mut out)
+        })?;
+        Ok(SelectionOrder::from_raw(out))
     }
 
-    pub(crate) fn selection_ordered(
-        &self,
-        selection: &RawSelection,
+    pub(crate) fn selection_ordered<'a>(
+        &'a self,
+        selection: &Selection<'a>,
         desired: SelectionOrder,
-    ) -> Option<RawSelection> {
+    ) -> Result<Selection<'a>> {
+        self.verify_selection(selection)?;
         let mut out = sys::GhosttySelection::default();
-        let rc = unsafe {
+        check(unsafe {
             sys::ghostty_terminal_selection_ordered(
                 self.raw,
                 &selection.raw,
                 desired.to_raw(),
                 &mut out,
             )
-        };
-        (rc == sys::GHOSTTY_SUCCESS).then_some(RawSelection { raw: out })
+        })?;
+        Ok(self.wrap_selection(out))
     }
 
     pub(crate) fn selection_contains(
         &self,
-        selection: &RawSelection,
+        selection: &Selection<'_>,
         tag: GridPointTag,
         x: u16,
         y: u32,
-    ) -> bool {
+    ) -> Result<bool> {
+        self.verify_selection(selection)?;
         let pt = make_point(tag, x, y);
         let mut contains = false;
-        let rc = unsafe {
+        check(unsafe {
             sys::ghostty_terminal_selection_contains(self.raw, &selection.raw, pt, &mut contains)
-        };
-        rc == sys::GHOSTTY_SUCCESS && contains
+        })?;
+        Ok(contains)
     }
 
-    pub(crate) fn selection_adjust(
-        &self,
-        selection: &mut RawSelection,
+    pub(crate) fn selection_adjust<'a>(
+        &'a self,
+        selection: &mut Selection<'a>,
         adjust: SelectionAdjust,
     ) -> Result<()> {
+        self.verify_selection(selection)?;
         check(unsafe {
             sys::ghostty_terminal_selection_adjust(self.raw, &mut selection.raw, adjust.to_raw())
         })
@@ -1573,8 +1937,11 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // Free the C handle while `self.inbox` is still alive.
-        unsafe { sys::ghostty_terminal_free(self.raw) };
+        // Free the C handle before reclaiming `inbox` so no callback can run on freed memory.
+        unsafe {
+            sys::ghostty_terminal_free(self.raw);
+            drop(Box::from_raw(self.inbox.as_ptr()));
+        }
     }
 }
 
@@ -1626,6 +1993,41 @@ fn ghostty_string_opt(s: sys::GhosttyString) -> Option<String> {
     (!bytes.is_empty()).then(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
+fn is_utf8_plain_text_mime(mime: &[u8]) -> bool {
+    let mut parts = mime.split(|&b| b == b';');
+    let Some(media_type) = parts.next() else {
+        return false;
+    };
+    if !media_type.trim_ascii().eq_ignore_ascii_case(b"text/plain") {
+        return false;
+    }
+    for param in parts {
+        let param = param.trim_ascii();
+        if param.is_empty() {
+            continue;
+        }
+        let Some(eq) = param.iter().position(|&b| b == b'=') else {
+            return false;
+        };
+        let key = param[..eq].trim_ascii();
+        let val = param[eq + 1..].trim_ascii();
+        let val = val
+            .strip_prefix(b"\"")
+            .and_then(|v| v.strip_suffix(b"\""))
+            .unwrap_or(val);
+        if !key.eq_ignore_ascii_case(b"charset") || !val.eq_ignore_ascii_case(b"utf-8") {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+unsafe fn push_effect(userdata: *mut c_void, effect: TerminalEffect) {
+    let cell = unsafe { &*userdata.cast::<UnsafeCell<EffectInbox>>() };
+    unsafe { (*cell.get()).effects.push(effect) };
+}
+
 unsafe extern "C" fn on_write_pty(
     _terminal: sys::GhosttyTerminal,
     userdata: *mut c_void,
@@ -1636,9 +2038,8 @@ unsafe extern "C" fn on_write_pty(
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &mut *userdata.cast::<EffectInbox>() };
         let bytes = unsafe { slice::from_raw_parts(data, len) }.to_vec();
-        inbox.effects.push(TerminalEffect::WritePty(bytes));
+        unsafe { push_effect(userdata, TerminalEffect::WritePty(bytes)) };
     }));
 }
 
@@ -1647,8 +2048,7 @@ unsafe extern "C" fn on_bell(_terminal: sys::GhosttyTerminal, userdata: *mut c_v
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &mut *userdata.cast::<EffectInbox>() };
-        inbox.effects.push(TerminalEffect::Bell);
+        unsafe { push_effect(userdata, TerminalEffect::Bell) };
     }));
 }
 
@@ -1657,11 +2057,10 @@ unsafe extern "C" fn on_title_changed(terminal: sys::GhosttyTerminal, userdata: 
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &mut *userdata.cast::<EffectInbox>() };
         let title = read_terminal_string(terminal, sys::GHOSTTY_TERMINAL_DATA_TITLE)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
-        inbox.effects.push(TerminalEffect::TitleChanged(title));
+        unsafe { push_effect(userdata, TerminalEffect::TitleChanged(title)) };
     }));
 }
 
@@ -1670,10 +2069,9 @@ unsafe extern "C" fn on_pwd_changed(terminal: sys::GhosttyTerminal, userdata: *m
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &mut *userdata.cast::<EffectInbox>() };
         let pwd =
             read_terminal_string(terminal, sys::GHOSTTY_TERMINAL_DATA_PWD).unwrap_or_default();
-        inbox.effects.push(TerminalEffect::PwdChanged(pwd));
+        unsafe { push_effect(userdata, TerminalEffect::PwdChanged(pwd)) };
     }));
 }
 
@@ -1686,7 +2084,10 @@ unsafe extern "C" fn on_size(
         return false;
     }
     let res = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &*userdata.cast::<EffectInbox>() };
+        let (cell_width, cell_height) = {
+            let cell = unsafe { &*userdata.cast::<UnsafeCell<EffectInbox>>() };
+            unsafe { (*cell.get()).cell_size_px }
+        };
         let (mut cols, mut rows) = (0u16, 0u16);
         unsafe {
             sys::ghostty_terminal_get(
@@ -1702,8 +2103,8 @@ unsafe extern "C" fn on_size(
             *out = sys::GhosttySizeReportSize {
                 rows,
                 columns: cols,
-                cell_width: inbox.cell_size_px.0,
-                cell_height: inbox.cell_size_px.1,
+                cell_width,
+                cell_height,
             };
         }
     }));
@@ -1719,8 +2120,11 @@ unsafe extern "C" fn on_color_scheme(
         return false;
     }
     let res = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &*userdata.cast::<EffectInbox>() };
-        unsafe { *out = inbox.color_scheme.to_raw() };
+        let scheme = {
+            let cell = unsafe { &*userdata.cast::<UnsafeCell<EffectInbox>>() };
+            unsafe { (*cell.get()).color_scheme }
+        };
+        unsafe { *out = scheme.to_raw() };
     }));
     res.is_ok()
 }
@@ -1734,39 +2138,62 @@ unsafe extern "C" fn on_clipboard_write(
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &mut *userdata.cast::<EffectInbox>() };
+        let max_clipboard_bytes = {
+            let cell = unsafe { &*userdata.cast::<UnsafeCell<EffectInbox>>() };
+            unsafe { (*cell.get()).max_clipboard_bytes }
+        };
         let req = unsafe { &*write };
         let location = match req.location {
             sys::GHOSTTY_CLIPBOARD_LOCATION_SELECTION => ClipboardLocation::Selection,
             sys::GHOSTTY_CLIPBOARD_LOCATION_PRIMARY => ClipboardLocation::Primary,
             _ => ClipboardLocation::Standard,
         };
-        let (text, cleared) = if req.contents_len == 0 || req.contents.is_null() {
-            (None, true)
-        } else {
-            let items = unsafe { slice::from_raw_parts(req.contents, req.contents_len) };
-            let text = items
-                .iter()
-                .find(|item| {
-                    let mime = ghostty_string_bytes(item.mime);
-                    mime.eq_ignore_ascii_case(b"text/plain")
-                        || mime
-                            .get(..11)
-                            .is_some_and(|p| p.eq_ignore_ascii_case(b"text/plain;"))
-                })
-                .and_then(|item| std::str::from_utf8(ghostty_string_bytes(item.data)).ok())
-                .map(str::to_owned);
-            (text, false)
+
+        // Runner's host clipboard commits a single non-empty UTF-8 `text/plain`
+        // value up to `max_clipboard_bytes`. Reject clears, multi-representation
+        // writes (cannot be committed atomically), non-text MIME types, oversize
+        // writes, and invalid UTF-8 before queuing or acknowledging.
+        let outcome: std::result::Result<String, sys::GhosttyClipboardWriteResult> =
+            if req.contents_len == 0 {
+                Err(sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED)
+            } else if req.contents.is_null() {
+                Err(sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA)
+            } else if req.contents_len != 1 {
+                Err(sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED)
+            } else {
+                let items = unsafe { slice::from_raw_parts(req.contents, req.contents_len) };
+                let item = &items[0];
+                if !is_utf8_plain_text_mime(ghostty_string_bytes(item.mime)) {
+                    Err(sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED)
+                } else {
+                    let data = ghostty_string_bytes(item.data);
+                    if data.is_empty() {
+                        Err(sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED)
+                    } else if data.len() > max_clipboard_bytes {
+                        Err(sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED)
+                    } else {
+                        match std::str::from_utf8(data) {
+                            Ok(text) => Ok(text.to_owned()),
+                            Err(_) => Err(sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA),
+                        }
+                    }
+                }
+            };
+
+        let reply_result = match outcome {
+            Ok(text) => {
+                unsafe { push_effect(userdata, TerminalEffect::ClipboardWrite { location, text }) };
+                sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
+            }
+            Err(code) => code,
         };
-        inbox.effects.push(TerminalEffect::ClipboardWrite {
-            location,
-            text,
-            cleared,
-        });
+
+        // Call `reply` with no Rust borrow on `EffectInbox` live, because OSC 5522
+        // replies synchronously invoke `on_write_pty`.
         if let Some(reply_fn) = req.reply {
             let reply = sys::GhosttyClipboardWriteReply {
                 size: size_of::<sys::GhosttyClipboardWriteReply>(),
-                result: sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS,
+                result: reply_result,
                 remember: false,
             };
             unsafe { reply_fn(write, &reply) };
@@ -1783,7 +2210,6 @@ unsafe extern "C" fn on_program_status(
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &mut *userdata.cast::<EffectInbox>() };
         let r = unsafe { &*report };
         let state = match r.state {
             sys::GHOSTTY_PROGRAM_STATUS_STATE_IDLE => ProgramStatusState::Idle,
@@ -1801,17 +2227,16 @@ unsafe extern "C" fn on_program_status(
             _ => None,
         };
         let progress = u8::try_from(r.progress).ok();
-        inbox
-            .effects
-            .push(TerminalEffect::ProgramStatus(RawProgramStatus {
-                state,
-                kind,
-                progress,
-                id: ghostty_string_owned(r.id),
-                app: ghostty_string_opt(r.app),
-                title: ghostty_string_opt(r.title),
-                message: ghostty_string_opt(r.message),
-            }));
+        let status = RawProgramStatus {
+            state,
+            kind,
+            progress,
+            id: ghostty_string_owned(r.id),
+            app: ghostty_string_opt(r.app),
+            title: ghostty_string_opt(r.title),
+            message: ghostty_string_opt(r.message),
+        };
+        unsafe { push_effect(userdata, TerminalEffect::ProgramStatus(status)) };
     }));
 }
 
@@ -1824,7 +2249,6 @@ unsafe extern "C" fn on_semantic_prompt(
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &mut *userdata.cast::<EffectInbox>() };
         let ev = unsafe { &*event };
         let kind = match ev.kind {
             sys::GHOSTTY_SEMANTIC_PROMPT_PROMPT_START => SemanticPromptKind::PromptStart,
@@ -1839,15 +2263,14 @@ unsafe extern "C" fn on_semantic_prompt(
             sys::GHOSTTY_SEMANTIC_PROMPT_PROMPT_SECONDARY => PromptKind::Secondary,
             _ => PromptKind::Primary,
         };
-        inbox
-            .effects
-            .push(TerminalEffect::SemanticPrompt(SemanticPromptEvent {
-                kind,
-                prompt_kind,
-                exit_code: ev.has_exit_code.then_some(ev.exit_code),
-                command: ghostty_string_owned(ev.command),
-                error: ghostty_string_owned(ev.error),
-            }));
+        let sem = SemanticPromptEvent {
+            kind,
+            prompt_kind,
+            exit_code: ev.has_exit_code.then_some(ev.exit_code),
+            command: ghostty_string_owned(ev.command),
+            error: ghostty_string_owned(ev.error),
+        };
+        unsafe { push_effect(userdata, TerminalEffect::SemanticPrompt(sem)) };
     }));
 }
 
@@ -1860,8 +2283,7 @@ unsafe extern "C" fn on_render_hold(
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &mut *userdata.cast::<EffectInbox>() };
-        inbox.effects.push(TerminalEffect::RenderHold(held));
+        unsafe { push_effect(userdata, TerminalEffect::RenderHold(held)) };
     }));
 }
 
@@ -1870,7 +2292,6 @@ unsafe extern "C" fn on_reset(_terminal: sys::GhosttyTerminal, userdata: *mut c_
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let inbox = unsafe { &mut *userdata.cast::<EffectInbox>() };
-        inbox.effects.push(TerminalEffect::Reset);
+        unsafe { push_effect(userdata, TerminalEffect::Reset) };
     }));
 }

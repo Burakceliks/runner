@@ -5,14 +5,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn zig_target(target: &str) -> &'static str {
+const DEFAULT_MACOS_DEPLOYMENT_TARGET: &str = "12.0";
+
+fn macos_deployment_target() -> String {
+    let raw = env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_MACOS_DEPLOYMENT_TARGET.to_owned());
+    if raw.contains('.') {
+        raw
+    } else {
+        format!("{raw}.0")
+    }
+}
+
+fn zig_target(target: &str) -> String {
     match target {
-        "aarch64-apple-darwin" => "aarch64-macos",
-        "x86_64-apple-darwin" => "x86_64-macos",
-        "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
-        "aarch64-pc-windows-msvc" => "aarch64-windows-msvc",
-        "x86_64-unknown-linux-gnu" => "x86_64-linux-gnu",
-        "aarch64-unknown-linux-gnu" => "aarch64-linux-gnu",
+        "aarch64-apple-darwin" => format!("aarch64-macos.{}", macos_deployment_target()),
+        "x86_64-apple-darwin" => format!("x86_64-macos.{}", macos_deployment_target()),
+        "x86_64-pc-windows-msvc" => "x86_64-windows-msvc".to_owned(),
+        "aarch64-pc-windows-msvc" => "aarch64-windows-msvc".to_owned(),
+        "x86_64-unknown-linux-gnu" => "x86_64-linux-gnu".to_owned(),
+        "aarch64-unknown-linux-gnu" => "aarch64-linux-gnu".to_owned(),
         other => panic!("ghostty-vt-sys: unsupported Rust target for libghostty-vt: {other}"),
     }
 }
@@ -143,6 +158,7 @@ fn main() {
     }
     for var in [
         "ZIG",
+        "MACOSX_DEPLOYMENT_TARGET",
         "LIBGHOSTTY_VT_ZIG_SYSTEM_DIR",
         "LIBGHOSTTY_VT_ZIG_GLOBAL_CACHE_DIR",
         "LIBGHOSTTY_VT_WINDOWS_LIBC",

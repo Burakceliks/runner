@@ -1,3 +1,7 @@
+use std::ffi::c_void;
+use std::ptr;
+use std::slice;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD;
@@ -6,6 +10,7 @@ use ghostty_vt_sys as sys;
 
 use super::*;
 use crate::palette::Rgb;
+use crate::terminal::MAX_CLIPBOARD_BYTES;
 
 fn encode_test_png(color_type: png::ColorType, width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -13,7 +18,7 @@ fn encode_test_png(color_type: png::ColorType, width: u32, height: u32, pixels: 
     encoder.set_color(color_type);
     encoder.set_depth(png::BitDepth::Eight);
     if color_type == png::ColorType::Indexed {
-        encoder.set_palette(vec![255, 0, 0, 0, 255, 0]);
+        encoder.set_palette(vec![255, 0, 0, 0, 255, 0, 0, 0, 255]);
     }
     let mut writer = encoder.write_header().unwrap();
     writer.write_image_data(pixels).unwrap();
@@ -21,35 +26,112 @@ fn encode_test_png(color_type: png::ColorType, width: u32, height: u32, pixels: 
     out
 }
 
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn craft_ihdr_only_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(b"IEND");
+    out.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+    out
+}
+
+fn collect_pty_replies(effects: &[TerminalEffect]) -> Vec<u8> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            TerminalEffect::WritePty(b) => Some(b.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
 #[test]
-fn sys_png_callback_decodes_valid_pngs_and_rejects_corrupt_data() {
-    let cases = [
-        ("rgba", png::ColorType::Rgba, vec![10, 20, 30, 255]),
-        ("rgb", png::ColorType::Rgb, vec![10, 20, 30]),
-        ("gray", png::ColorType::Grayscale, vec![128]),
-        ("gray_alpha", png::ColorType::GrayscaleAlpha, vec![128, 200]),
-        ("indexed", png::ColorType::Indexed, vec![0]),
+fn sys_png_callback_decodes_pixels_and_enforces_limits_before_allocating() {
+    let cases: [(&str, png::ColorType, Vec<u8>, Vec<u8>); 5] = [
+        (
+            "rgba",
+            png::ColorType::Rgba,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        ),
+        (
+            "rgb",
+            png::ColorType::Rgb,
+            vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+            ],
+        ),
+        (
+            "gray",
+            png::ColorType::Grayscale,
+            vec![10, 64, 128, 250],
+            vec![
+                10, 10, 10, 255, 64, 64, 64, 255, 128, 128, 128, 255, 250, 250, 250, 255,
+            ],
+        ),
+        (
+            "gray_alpha",
+            png::ColorType::GrayscaleAlpha,
+            vec![10, 20, 30, 40, 50, 60, 70, 80],
+            vec![
+                10, 10, 10, 20, 30, 30, 30, 40, 50, 50, 50, 60, 70, 70, 70, 80,
+            ],
+        ),
+        (
+            "indexed",
+            png::ColorType::Indexed,
+            vec![0, 1, 2, 0],
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255,
+            ],
+        ),
     ];
-    for (idx, (label, color_type, pixels)) in cases.into_iter().enumerate() {
+
+    for (idx, (label, color_type, pixels, expected_rgba)) in cases.into_iter().enumerate() {
+        let png_bytes = encode_test_png(color_type, 2, 2, &pixels);
+        let decoded = decode_png_into_ghostty(ptr::null(), &png_bytes)
+            .unwrap_or_else(|| panic!("direct decode failed for {label}"));
+        assert_eq!((decoded.width, decoded.height), (2, 2), "{label}");
+        let got = unsafe { slice::from_raw_parts(decoded.data, decoded.data_len) }.to_vec();
+        unsafe { sys::ghostty_free(ptr::null(), decoded.data, decoded.data_len) };
+        assert_eq!(got, expected_rgba, "pixel mismatch for {label}");
+
         let mut term = Terminal::new(&TerminalConfig {
             kitty_image_storage_limit: 1024 * 1024,
             ..TerminalConfig::default()
         })
         .unwrap();
-        let png_bytes = encode_test_png(color_type, 1, 1, &pixels);
         let b64 = STANDARD.encode(&png_bytes);
         let id = idx + 1;
         let cmd = format!("\x1b_Ga=t,f=100,i={id};{b64}\x1b\\");
         term.vt_write(cmd.as_bytes());
-        let replies: Vec<u8> = term
-            .take_effects()
-            .into_iter()
-            .filter_map(|e| match e {
-                TerminalEffect::WritePty(b) => Some(b),
-                _ => None,
-            })
-            .flatten()
-            .collect();
+        let replies = collect_pty_replies(&term.take_effects());
         let expected = format!("\x1b_Gi={id};OK\x1b\\");
         assert_eq!(
             String::from_utf8_lossy(&replies),
@@ -58,6 +140,46 @@ fn sys_png_callback_decodes_valid_pngs_and_rejects_corrupt_data() {
         );
     }
 
+    // Oversized headers must be rejected before calling Ghostty's allocator.
+    static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn counting_alloc(
+        _ctx: *mut c_void,
+        _len: usize,
+        _alignment: u8,
+        _ret_addr: usize,
+    ) -> *mut c_void {
+        ALLOC_CALLS.fetch_add(1, Ordering::SeqCst);
+        ptr::null_mut()
+    }
+    let mut alloc_ctx = 0u8;
+    let counting_allocator = sys::GhosttyAllocator {
+        ctx: (&raw mut alloc_ctx).cast(),
+        vtable: &sys::GhosttyAllocatorVtable {
+            alloc: Some(counting_alloc),
+            ..Default::default()
+        },
+    };
+    for (w, h) in [(MAX_PNG_DIMENSION + 1, 1), (50_000, 50_000)] {
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        let oversized = craft_ihdr_only_png(w, h);
+        assert!(
+            decode_png_into_ghostty(&counting_allocator, &oversized).is_none(),
+            "oversized header {w}x{h} should fail"
+        );
+        assert_eq!(
+            ALLOC_CALLS.load(Ordering::SeqCst),
+            0,
+            "oversized header {w}x{h} must fail before allocator call"
+        );
+    }
+
+    // Valid small PNG fails cleanly when Ghostty's allocator denies allocation.
+    let valid_small = encode_test_png(png::ColorType::Rgba, 1, 1, &[1, 2, 3, 255]);
+    ALLOC_CALLS.store(0, Ordering::SeqCst);
+    assert!(decode_png_into_ghostty(&counting_allocator, &valid_small).is_none());
+    assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 1);
+
+    // Corrupt PNG through Kitty graphics gets an error reply.
     let mut term = Terminal::new(&TerminalConfig {
         kitty_image_storage_limit: 1024 * 1024,
         ..TerminalConfig::default()
@@ -66,15 +188,7 @@ fn sys_png_callback_decodes_valid_pngs_and_rejects_corrupt_data() {
     let bad_b64 = STANDARD.encode(b"not a png");
     let cmd = format!("\x1b_Ga=t,f=100,i=99;{bad_b64}\x1b\\");
     term.vt_write(cmd.as_bytes());
-    let replies: Vec<u8> = term
-        .take_effects()
-        .into_iter()
-        .filter_map(|e| match e {
-            TerminalEffect::WritePty(b) => Some(b),
-            _ => None,
-        })
-        .flatten()
-        .collect();
+    let replies = collect_pty_replies(&term.take_effects());
     let text = String::from_utf8_lossy(&replies);
     assert!(
         text.starts_with("\x1b_Gi=99;") && !text.contains(";OK"),
@@ -211,9 +325,8 @@ fn terminal_callbacks_and_graphics_disabled_behave_as_configured() {
         e,
         TerminalEffect::ClipboardWrite {
             location: ClipboardLocation::Standard,
-            text: Some(t),
-            cleared: false,
-        } if t == "hi"
+            text,
+        } if text == "hi"
     )));
     assert!(effects
         .iter()
@@ -259,15 +372,132 @@ fn terminal_callbacks_and_graphics_disabled_behave_as_configured() {
 }
 
 #[test]
-fn snapshot_round_trips_split_escape_sequences_and_render_state() {
+fn clipboard_write_validates_representations_acknowledgements_and_size_caps() {
+    let mut term = Terminal::new(&TerminalConfig::default()).unwrap();
+
+    let send_5522 = |term: &mut Terminal, id: &str, entries: &[(&str, &[u8])]| {
+        term.vt_write(format!("\x1b]5522;type=write:id={id}\x1b\\").as_bytes());
+        for &(mime, data) in entries {
+            let mime_b64 = STANDARD.encode(mime);
+            let data_b64 = STANDARD.encode(data);
+            term.vt_write(
+                format!("\x1b]5522;type=wdata:mime={mime_b64};{data_b64}\x1b\\").as_bytes(),
+            );
+        }
+        term.vt_write(b"\x1b]5522;type=wdata\x1b\\");
+        let effects = term.take_effects();
+        let replies = String::from_utf8_lossy(&collect_pty_replies(&effects)).into_owned();
+        let writes: Vec<(ClipboardLocation, String)> = effects
+            .into_iter()
+            .filter_map(|e| match e {
+                TerminalEffect::ClipboardWrite { location, text } => Some((location, text)),
+                _ => None,
+            })
+            .collect();
+        (replies, writes)
+    };
+
+    // Valid single text/plain representation -> DONE + queued.
+    let (replies, writes) = send_5522(&mut term, "ok1", &[("text/plain", b"hello")]);
+    assert_eq!(replies, "\x1b]5522;type=write:status=DONE:id=ok1\x1b\\");
+    assert_eq!(writes, vec![(ClipboardLocation::Standard, "hello".into())]);
+
+    // Valid text/plain;charset=utf-8 -> DONE + queued.
+    let (replies, writes) = send_5522(&mut term, "ok2", &[("text/plain; charset=UTF-8", b"ok")]);
+    assert_eq!(replies, "\x1b]5522;type=write:status=DONE:id=ok2\x1b\\");
+    assert_eq!(writes, vec![(ClipboardLocation::Standard, "ok".into())]);
+
+    // Non-text MIME -> ENOSYS + nothing queued.
+    let (replies, writes) = send_5522(&mut term, "png", &[("image/png", b"\x89PNG")]);
+    assert_eq!(replies, "\x1b]5522;type=write:status=ENOSYS:id=png\x1b\\");
+    assert!(writes.is_empty());
+
+    // Multi-representation write cannot be committed atomically -> ENOSYS + nothing queued.
+    let (replies, writes) = send_5522(
+        &mut term,
+        "multi",
+        &[("text/plain", b"hello"), ("text/html", b"<b>hello</b>")],
+    );
+    assert_eq!(replies, "\x1b]5522;type=write:status=ENOSYS:id=multi\x1b\\");
+    assert!(writes.is_empty());
+
+    // Clear write (0 representations) -> ENOSYS + nothing queued.
+    let (replies, writes) = send_5522(&mut term, "clr", &[]);
+    assert_eq!(replies, "\x1b]5522;type=write:status=ENOSYS:id=clr\x1b\\");
+    assert!(writes.is_empty());
+
+    // Invalid UTF-8 in text/plain -> EINVAL + nothing queued.
+    let (replies, writes) = send_5522(&mut term, "badutf8", &[("text/plain", b"\xff\xfe")]);
+    assert_eq!(
+        replies,
+        "\x1b]5522;type=write:status=EINVAL:id=badutf8\x1b\\"
+    );
+    assert!(writes.is_empty());
+
+    // Non-UTF-8 charset parameter -> ENOSYS + nothing queued.
+    let (replies, writes) = send_5522(
+        &mut term,
+        "latin1",
+        &[("text/plain;charset=iso-8859-1", b"hi")],
+    );
+    assert_eq!(
+        replies,
+        "\x1b]5522;type=write:status=ENOSYS:id=latin1\x1b\\"
+    );
+    assert!(writes.is_empty());
+
+    // OSC 5522 oversize write hits Ghostty's configured max bytes -> EFBIG + nothing queued.
+    let mut small_limit = Terminal::new(&TerminalConfig {
+        clipboard_write_max_bytes: 8,
+        ..TerminalConfig::default()
+    })
+    .unwrap();
+    let (replies, writes) = send_5522(&mut small_limit, "big", &[("text/plain", b"012345678")]);
+    assert_eq!(replies, "\x1b]5522;type=write:status=EFBIG:id=big\x1b\\");
+    assert!(writes.is_empty());
+
+    // OSC 52 respects exact MAX_CLIPBOARD_BYTES cap and rejects empty, oversize, and invalid UTF-8.
+    let max_payload = "a".repeat(MAX_CLIPBOARD_BYTES);
+    term.vt_write(format!("\x1b]52;c;{}\x07", STANDARD.encode(&max_payload)).as_bytes());
+    let writes: Vec<String> = term
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            TerminalEffect::ClipboardWrite { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].len(), MAX_CLIPBOARD_BYTES);
+
+    let oversize_payload = format!("{max_payload}a");
+    for seq in [
+        format!("\x1b]52;c;{}\x07", STANDARD.encode(&oversize_payload)),
+        "\x1b]52;c;\x07".to_owned(),
+        format!("\x1b]52;c;{}\x07", STANDARD.encode(b"\xff\xfe")),
+    ] {
+        term.vt_write(seq.as_bytes());
+        assert!(
+            !term
+                .take_effects()
+                .iter()
+                .any(|e| matches!(e, TerminalEffect::ClipboardWrite { .. })),
+            "invalid/oversize/empty OSC 52 must not queue ClipboardWrite"
+        );
+    }
+}
+
+#[test]
+fn snapshot_round_trips_split_escape_sequences_and_render_state_graphemes() {
     let config = TerminalConfig {
         cols: 20,
         rows: 5,
         ..TerminalConfig::default()
     };
     let mut term = Terminal::new(&config).unwrap();
-    // Leave an unfinished CSI color sequence across snapshot boundary.
-    term.vt_write(b"line1\r\n\x1b[38;2;255;0;");
+    // Write an ASCII cell, a combining grapheme cluster, and leave an unfinished
+    // CSI color sequence across the snapshot boundary.
+    term.vt_write("Ae\u{0301}\r\n\x1b[38;2;255;0;".as_bytes());
     assert!(!term.vt_ground());
     let snap = term.encode_snapshot().unwrap();
     assert!(!snap.is_empty());
@@ -282,8 +512,13 @@ fn snapshot_round_trips_split_escape_sequences_and_render_state() {
     render.update(&restored).unwrap();
     let rows = render.collect_rows().unwrap();
     assert_eq!(rows.len(), 5);
-    assert_eq!(rows[0].cells[0].info.codepoint, 'l' as u32);
+    assert_eq!(rows[0].cells[0].info.codepoint, 'A' as u32);
+    assert_eq!(rows[0].cells[0].graphemes, vec!['A']);
+    assert_eq!(rows[0].cells[1].info.codepoint, 'e' as u32);
+    assert_eq!(rows[0].cells[1].graphemes, vec!['e', '\u{0301}']);
+    assert!(rows[0].cells[2].graphemes.is_empty());
     assert_eq!(rows[1].cells[0].info.codepoint, 'r' as u32);
+    assert_eq!(rows[1].cells[0].graphemes, vec!['r']);
     assert_eq!(
         rows[1].cells[0].style.fg,
         StyleColor::Rgb(Rgb { r: 255, g: 0, b: 0 })
@@ -291,8 +526,14 @@ fn snapshot_round_trips_split_escape_sequences_and_render_state() {
 }
 
 #[test]
-fn search_selection_and_encoders_work_end_to_end() {
+fn search_selection_handle_guards_and_encoders_work_end_to_end() {
     let mut term = Terminal::new(&TerminalConfig {
+        cols: 20,
+        rows: 5,
+        ..TerminalConfig::default()
+    })
+    .unwrap();
+    let other_term = Terminal::new(&TerminalConfig {
         cols: 20,
         rows: 5,
         ..TerminalConfig::default()
@@ -302,36 +543,88 @@ fn search_selection_and_encoders_work_end_to_end() {
 
     let mut search = Search::new(&term).unwrap();
     search.set_select_scroll(SearchScroll::None).unwrap();
-    search.set_needle(Some("alpha")).unwrap();
-    search.run().unwrap();
+    // Wrong terminal is rejected.
+    assert_eq!(
+        search.set_needle(&other_term, Some("alpha")),
+        Err(VtError::InvalidValue)
+    );
+    search.set_needle(&term, Some("alpha")).unwrap();
+    search.run(&term).unwrap();
     assert_eq!(search.total_matches(), 2);
-    assert!(search.select_next().unwrap());
+    assert!(search.select_next(&mut term).unwrap());
     assert_eq!(search.selected_index(), Some(0));
-    let matched = search.selected_match().unwrap();
-    let formatted = term
-        .format(FormatOptions {
-            kind: FormatKind::Plain,
-            unwrap: true,
-            trim: true,
-            extras: 0,
-            selection: Some(matched),
-        })
+    {
+        let matched = search.selected_match(&term).unwrap().unwrap();
+        assert_eq!(
+            other_term.format_selection(FormatOptions::default(), &matched),
+            Err(VtError::InvalidValue)
+        );
+        let formatted = term
+            .format_selection(
+                FormatOptions {
+                    kind: FormatKind::Plain,
+                    unwrap: true,
+                    trim: true,
+                    extras: 0,
+                },
+                &matched,
+            )
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&formatted), "ALPHA");
+    }
+    let span = search
+        .selected_match_span(&term, GridPointTag::Active)
+        .unwrap()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&formatted), "ALPHA");
+    assert_eq!(span.start, (0, 1));
+    assert_eq!(span.end, (4, 1));
 
-    let start = term.grid_ref(GridPointTag::Active, 6, 0).unwrap();
-    let word = term.select_word(start, None).unwrap();
-    term.set_selection(Some(word)).unwrap();
+    // Mutating the terminal invalidates unsynced search match reads until re-fed.
+    term.vt_write(b"!");
+    assert_eq!(
+        search.selected_match(&term).err(),
+        Some(VtError::InvalidValue)
+    );
+    assert_eq!(search.matches(&term).err(), Some(VtError::InvalidValue));
+    search.run(&term).unwrap();
+    assert_eq!(search.matches(&term).unwrap().len(), 2);
+
+    // Selection mutation and tracked refs enforce owner and active-screen checks.
+    assert!(term
+        .select_and_set_word(GridPointTag::Active, 6, 0, None)
+        .unwrap());
     let copied = term
-        .format(FormatOptions {
+        .format_active_selection(FormatOptions {
             kind: FormatKind::Plain,
             unwrap: true,
             trim: true,
             extras: 0,
-            selection: term.selection(),
         })
+        .unwrap()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&copied), "beta");
+    let active_span = term.active_selection_span(GridPointTag::Active).unwrap();
+    assert_eq!(active_span.start, (6, 0));
+    assert_eq!(active_span.end, (9, 0));
+
+    let tracked = term.track_grid_ref(GridPointTag::Active, 6, 0).unwrap();
+    assert_eq!(
+        tracked.snapshot(&other_term).err(),
+        Some(VtError::InvalidValue)
+    );
+    {
+        let snap_ref = tracked.snapshot(&term).unwrap().unwrap();
+        assert_eq!(snap_ref.cell().unwrap().codepoint, 'b' as u32);
+    }
+    // Switching to alternate screen hides primary-screen tracked snapshots so
+    // inactive-screen refs are never handed to active-screen selection APIs.
+    term.vt_write(b"\x1b[?1049h");
+    assert!(tracked.snapshot(&term).unwrap().is_none());
+    term.vt_write(b"\x1b[?1049l");
+    {
+        let snap_ref = tracked.snapshot(&term).unwrap().unwrap();
+        assert_eq!(snap_ref.cell().unwrap().codepoint, 'b' as u32);
+    }
 
     assert_eq!(
         encode_color_scheme_report(ColorScheme::Dark).unwrap(),
@@ -353,6 +646,21 @@ fn search_selection_and_encoders_work_end_to_end() {
 
     let mut key_enc = KeyEncoder::new().unwrap();
     key_enc.sync_from_terminal(&term).unwrap();
+    // Owned UTF-8 text is cleared from the event before encode() returns.
+    {
+        let dynamic = String::from("x");
+        let encoded_char = key_enc
+            .encode(
+                sys::GHOSTTY_KEY_ACTION_PRESS,
+                sys::GHOSTTY_KEY_X,
+                0,
+                0,
+                &dynamic,
+                'x' as u32,
+            )
+            .unwrap();
+        assert_eq!(encoded_char, b"x");
+    }
     let encoded = key_enc
         .encode(
             sys::GHOSTTY_KEY_ACTION_PRESS,
@@ -483,13 +791,7 @@ fn osc_7501_parity_spike_against_861_rules() {
     assert_eq!(st_4097.len(), 4097);
     assert!(feed_7501(st_4097.as_bytes()).1.is_empty());
 
-    // 5. VT100 control/nesting behavior (Open Question 2 findings):
-    // - CAN (0x18) and SUB (0x1A) abort OSC 7501 cleanly.
-    // - New OSC introducer starts a real OSC 7501.
-    // - Per VT100/Paul Williams `osc_string`, C0 controls such as `\t` are ignored
-    //   (rather than aborting), `ESC` exits `osc_string` immediately without peeking
-    //   for `\`, and `ESC` from DCS/APC transitions to `escape` (so unescaped `\x1b]`
-    //   exits DCS/APC and starts an OSC).
+    // 5. VT100 control/nesting behavior (Open Question 2 findings 3 & 4):
     assert!(feed_7501(b"\x1b]7501;state=blocked\x18\x07").1.is_empty());
     assert!(feed_7501(b"\x1b]7501;state=blocked\x1a\x1b\\").1.is_empty());
     assert_eq!(feed_7501(b"\x1b]0;\x1b]7501;state=blocked\x07").1.len(), 1);
@@ -501,13 +803,27 @@ fn osc_7501_parity_spike_against_861_rules() {
         1
     );
 
-    // 6. Edge-case check: BEL-terminated 4096-byte sequence (body = 4088 bytes).
-    // Ghostty caps body at `4096 - 7 - 2 = 4087` (ST length), so a 4096-byte BEL
-    // sequence (4088-byte body) is rejected by Ghostty while 4095-byte BEL (4087-byte body) passes.
+    // 6. BEL-terminated 4096-byte sequence (Open Question 2 finding 2):
     let bel_4095 = format!("{prefix}{}\x07", "a".repeat(4095 - prefix.len() - 1));
     assert_eq!(bel_4095.len(), 4095);
     assert_eq!(feed_7501(bel_4095.as_bytes()).1.len(), 1);
     let bel_4096 = format!("{prefix}{}\x07", "a".repeat(4096 - prefix.len() - 1));
     assert_eq!(bel_4096.len(), 4096);
     assert!(feed_7501(bel_4096.as_bytes()).1.is_empty());
+
+    // 7. Duplicate-key order & explicit empty text (Open Question 2 findings 5 & 6):
+    // - Ghostty validates only the winning `msg` (last value wins), so an invalid
+    //   earlier `msg=a` followed by valid `msg=SGk=` emits a report, whereas
+    //   Runner's byte scanner rejects the whole report.
+    // - Ghostty's `Report.readOption` returns `null` for `v.len == 0` on `title`
+    //   and `msg`, collapsing explicit `title=` / `msg=` to absence (`None`),
+    //   whereas Runner preserves `Some("")`.
+    let (_, dup_reports) = feed_7501(b"\x1b]7501;state=working:msg=a:msg=SGk=\x1b\\");
+    assert_eq!(dup_reports.len(), 1);
+    assert_eq!(dup_reports[0].message.as_deref(), Some("Hi"));
+
+    let (_, empty_text_reports) = feed_7501(b"\x1b]7501;state=working:title=:msg=\x1b\\");
+    assert_eq!(empty_text_reports.len(), 1);
+    assert_eq!(empty_text_reports[0].title, None);
+    assert_eq!(empty_text_reports[0].message, None);
 }

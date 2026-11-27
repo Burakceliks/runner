@@ -29,9 +29,9 @@ pub(crate) use search::{Search, SearchScroll, SearchStatus};
 pub(crate) use terminal::{
     ActiveScreen, CellContentTag, CellInfo, CellWide, ClipboardLocation, ColorScheme, FormatKind,
     FormatOptions, GridPointTag, GridRef, ProgramStatusKind, ProgramStatusState, PromptKind,
-    RawProgramStatus, RawSelection, RowInfo, ScrollViewport, Scrollbar, SelectionAdjust,
-    SelectionOrder, SemanticPromptEvent, SemanticPromptKind, SnapshotDecodeOptions, Style,
-    StyleColor, Terminal, TerminalConfig, TerminalEffect, TrackedGridRef,
+    RawProgramStatus, RowInfo, ScrollViewport, Scrollbar, Selection, SelectionAdjust,
+    SelectionOrder, SelectionSpan, SemanticPromptEvent, SemanticPromptKind, SnapshotDecodeOptions,
+    Style, StyleColor, Terminal, TerminalConfig, TerminalEffect, TrackedGridRef,
 };
 
 pub(crate) const STYLE_FLAG_BOLD: u16 = 1 << 0;
@@ -44,9 +44,32 @@ pub(crate) const STYLE_FLAG_STRIKETHROUGH: u16 = 1 << 6;
 pub(crate) const STYLE_FLAG_OVERLINE: u16 = 1 << 7;
 pub(crate) const STYLE_UNDERLINE_MASK: u16 = 0x7 << (sys::GHOSTTY_STYLE_UNDERLINE_SHIFT as u16);
 
+/// Matches Ghostty's Kitty graphics limits (`graphics_image.zig`).
+pub(crate) const MAX_PNG_DIMENSION: u32 = 10_000;
+pub(crate) const MAX_PNG_RGBA_BYTES: usize = 400 * 1024 * 1024;
+const MAX_PNG_DECODER_METADATA_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnderlineStyle {
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
 #[inline]
-pub(crate) const fn style_underline(flags: u16) -> u32 {
-    ((flags & STYLE_UNDERLINE_MASK) >> (sys::GHOSTTY_STYLE_UNDERLINE_SHIFT as u16)) as u32
+pub(crate) fn style_underline(flags: u16) -> UnderlineStyle {
+    let raw = ((flags & STYLE_UNDERLINE_MASK) >> (sys::GHOSTTY_STYLE_UNDERLINE_SHIFT as u16)) as u8;
+    match sys::GhosttySgrUnderline::from(raw) {
+        sys::GHOSTTY_SGR_UNDERLINE_SINGLE => UnderlineStyle::Single,
+        sys::GHOSTTY_SGR_UNDERLINE_DOUBLE => UnderlineStyle::Double,
+        sys::GHOSTTY_SGR_UNDERLINE_CURLY => UnderlineStyle::Curly,
+        sys::GHOSTTY_SGR_UNDERLINE_DOTTED => UnderlineStyle::Dotted,
+        sys::GHOSTTY_SGR_UNDERLINE_DASHED => UnderlineStyle::Dashed,
+        _ => UnderlineStyle::None,
+    }
 }
 
 /// Pack a DEC private mode (`?`-prefixed) into `GhosttyMode`.
@@ -150,6 +173,42 @@ pub(crate) fn codepoint_width(ch: char) -> u8 {
     unsafe { sys::ghostty_unicode_codepoint_width(ch as u32) }
 }
 
+struct GhosttyAllocGuard {
+    allocator: *const sys::GhosttyAllocator,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl GhosttyAllocGuard {
+    fn alloc(allocator: *const sys::GhosttyAllocator, len: usize) -> Option<Self> {
+        let ptr = unsafe { sys::ghostty_alloc(allocator, len) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self {
+            allocator,
+            ptr,
+            len,
+        })
+    }
+
+    fn as_slice_mut(&mut self) -> &mut [u8] {
+        unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    fn into_raw(self) -> (*mut u8, usize) {
+        let out = (self.ptr, self.len);
+        std::mem::forget(self);
+        out
+    }
+}
+
+impl Drop for GhosttyAllocGuard {
+    fn drop(&mut self) {
+        unsafe { sys::ghostty_free(self.allocator, self.ptr, self.len) };
+    }
+}
+
 unsafe extern "C" fn sys_decode_png(
     _userdata: *mut c_void,
     allocator: *const sys::GhosttyAllocator,
@@ -162,81 +221,106 @@ unsafe extern "C" fn sys_decode_png(
     }
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         let bytes = unsafe { slice::from_raw_parts(data, data_len) };
-        let (width, height, rgba) = decode_png_rgba8(bytes)?;
-        let len = rgba.len();
-        let dst = unsafe { sys::ghostty_alloc(allocator, len) };
-        if dst.is_null() {
-            return None;
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst, len);
-            *out = sys::GhosttySysImage {
-                width,
-                height,
-                data: dst,
-                data_len: len,
-            };
-        }
+        let image = decode_png_into_ghostty(allocator, bytes)?;
+        unsafe { *out = image };
         Some(())
     }));
     matches!(result, Ok(Some(())))
 }
 
-fn decode_png_rgba8(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+/// Decode a PNG directly into memory allocated through Ghostty's `allocator`,
+/// enforcing Ghostty's pixel and byte budget before allocating any frame data.
+pub(crate) fn decode_png_into_ghostty(
+    allocator: *const sys::GhosttyAllocator,
+    bytes: &[u8],
+) -> Option<sys::GhosttySysImage> {
+    let mut decoder = png::Decoder::new_with_limits(
+        Cursor::new(bytes),
+        png::Limits {
+            bytes: MAX_PNG_DECODER_METADATA_BYTES,
+        },
+    );
     decoder.set_transformations(
         png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
     );
     let mut reader = decoder.read_info().ok()?;
-    let output_size = reader.output_buffer_size()?;
-    let mut raw = vec![0u8; output_size];
-    let info = reader.next_frame(&mut raw).ok()?;
-    if info.bit_depth != png::BitDepth::Eight || info.width == 0 || info.height == 0 {
+    let header = reader.info();
+    let (width, height) = (header.width, header.height);
+    if width == 0 || height == 0 || width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
         return None;
     }
-    let pixels = (info.width as usize).checked_mul(info.height as usize)?;
+    let pixels = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
     let rgba_len = pixels.checked_mul(4)?;
-    let frame = &raw[..info.buffer_size()];
-    let rgba = match info.color_type {
+    if rgba_len > MAX_PNG_RGBA_BYTES {
+        return None;
+    }
+    let (out_color, out_depth) = reader.output_color_type();
+    if out_depth != png::BitDepth::Eight || out_color == png::ColorType::Indexed {
+        return None;
+    }
+    let output_size = reader.output_buffer_size()?;
+    if output_size == 0 || output_size > rgba_len {
+        return None;
+    }
+
+    // Allocate the final RGBA buffer directly from Ghostty's (limited) allocator
+    // and decode + expand in place so no frame-sized Rust heap buffer is created.
+    let mut buf = GhosttyAllocGuard::alloc(allocator, rgba_len)?;
+    let frame_info = reader
+        .next_frame(&mut buf.as_slice_mut()[..output_size])
+        .ok()?;
+    if frame_info.width != width
+        || frame_info.height != height
+        || frame_info.bit_depth != png::BitDepth::Eight
+    {
+        return None;
+    }
+    let frame_len = frame_info.buffer_size();
+    let dst = buf.as_slice_mut();
+    match frame_info.color_type {
         png::ColorType::Rgba => {
-            if frame.len() != rgba_len {
+            if frame_len != rgba_len {
                 return None;
             }
-            frame.to_vec()
         }
         png::ColorType::Rgb => {
-            if frame.len() != pixels.checked_mul(3)? {
+            if frame_len != pixels.checked_mul(3)? {
                 return None;
             }
-            let mut out = Vec::with_capacity(rgba_len);
-            for &[r, g, b] in frame.as_chunks::<3>().0 {
-                out.extend_from_slice(&[r, g, b, 0xFF]);
+            for i in (0..pixels).rev() {
+                let (r, g, b) = (dst[i * 3], dst[i * 3 + 1], dst[i * 3 + 2]);
+                dst[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 0xFF]);
             }
-            out
         }
         png::ColorType::GrayscaleAlpha => {
-            if frame.len() != pixels.checked_mul(2)? {
+            if frame_len != pixels.checked_mul(2)? {
                 return None;
             }
-            let mut out = Vec::with_capacity(rgba_len);
-            for &[g, a] in frame.as_chunks::<2>().0 {
-                out.extend_from_slice(&[g, g, g, a]);
+            for i in (0..pixels).rev() {
+                let (g, a) = (dst[i * 2], dst[i * 2 + 1]);
+                dst[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, a]);
             }
-            out
         }
         png::ColorType::Grayscale => {
-            if frame.len() != pixels {
+            if frame_len != pixels {
                 return None;
             }
-            let mut out = Vec::with_capacity(rgba_len);
-            for &g in frame {
-                out.extend_from_slice(&[g, g, g, 0xFF]);
+            for i in (0..pixels).rev() {
+                let g = dst[i];
+                dst[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 0xFF]);
             }
-            out
         }
         png::ColorType::Indexed => return None,
-    };
-    Some((info.width, info.height, rgba))
+    }
+    let (ptr, data_len) = buf.into_raw();
+    Some(sys::GhosttySysImage {
+        width,
+        height,
+        data: ptr,
+        data_len,
+    })
 }
 
 unsafe extern "C" fn sys_log(

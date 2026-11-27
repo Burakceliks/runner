@@ -5,8 +5,8 @@ use std::ptr;
 
 use ghostty_vt_sys as sys;
 
-use super::terminal::{RawSelection, Terminal};
-use super::{check, Result};
+use super::terminal::{GridPointTag, Selection, SelectionSpan, Terminal};
+use super::{check, Result, VtError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SearchStatus {
@@ -23,6 +23,8 @@ pub(crate) enum SearchScroll {
 
 pub(crate) struct Search {
     raw: sys::GhosttySearch,
+    owner_id: u64,
+    synced_gen: Option<u64>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -32,11 +34,29 @@ impl Search {
         check(unsafe { sys::ghostty_search_new(ptr::null(), &mut raw, term.raw()) })?;
         Ok(Self {
             raw,
+            owner_id: term.id(),
+            synced_gen: Some(term.mutation_gen()),
             _not_send_sync: PhantomData,
         })
     }
 
-    pub(crate) fn set_needle(&mut self, needle: Option<&str>) -> Result<()> {
+    fn ensure_owner(&self, term: &Terminal) -> Result<()> {
+        if self.owner_id != term.id() {
+            return Err(VtError::InvalidValue);
+        }
+        Ok(())
+    }
+
+    fn ensure_synced(&self, term: &Terminal) -> Result<()> {
+        self.ensure_owner(term)?;
+        if self.synced_gen != Some(term.mutation_gen()) {
+            return Err(VtError::InvalidValue);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_needle(&mut self, term: &Terminal, needle: Option<&str>) -> Result<()> {
+        self.ensure_owner(term)?;
         match needle {
             Some(text) if !text.is_empty() => {
                 let s = sys::GhosttyString {
@@ -49,11 +69,19 @@ impl Search {
                         sys::GHOSTTY_SEARCH_OPT_NEEDLE,
                         (&raw const s).cast(),
                     )
-                })
+                })?;
+                if self.status() != SearchStatus::Complete {
+                    self.synced_gen = None;
+                }
+                Ok(())
             }
-            _ => check(unsafe {
-                sys::ghostty_search_set(self.raw, sys::GHOSTTY_SEARCH_OPT_NEEDLE, ptr::null())
-            }),
+            _ => {
+                check(unsafe {
+                    sys::ghostty_search_set(self.raw, sys::GHOSTTY_SEARCH_OPT_NEEDLE, ptr::null())
+                })?;
+                self.synced_gen = Some(term.mutation_gen());
+                Ok(())
+            }
         }
     }
 
@@ -71,12 +99,18 @@ impl Search {
         })
     }
 
-    pub(crate) fn run(&mut self) -> Result<()> {
-        check(unsafe { sys::ghostty_search_run(self.raw) })
+    pub(crate) fn run(&mut self, term: &Terminal) -> Result<()> {
+        self.ensure_owner(term)?;
+        check(unsafe { sys::ghostty_search_run(self.raw) })?;
+        self.synced_gen = Some(term.mutation_gen());
+        Ok(())
     }
 
-    pub(crate) fn feed(&mut self) -> Result<()> {
-        check(unsafe { sys::ghostty_search_feed(self.raw) })
+    pub(crate) fn feed(&mut self, term: &Terminal) -> Result<()> {
+        self.ensure_owner(term)?;
+        check(unsafe { sys::ghostty_search_feed(self.raw) })?;
+        self.synced_gen = Some(term.mutation_gen());
+        Ok(())
     }
 
     pub(crate) fn tick(&mut self) -> Result<SearchStatus> {
@@ -97,16 +131,24 @@ impl Search {
         status_from_raw(status)
     }
 
-    pub(crate) fn select_next(&mut self) -> Result<bool> {
-        match unsafe { sys::ghostty_search_select_next(self.raw) } {
+    pub(crate) fn select_next(&mut self, term: &mut Terminal) -> Result<bool> {
+        self.ensure_owner(term)?;
+        let rc = unsafe { sys::ghostty_search_select_next(self.raw) };
+        term.bump_mutation_gen();
+        self.synced_gen = Some(term.mutation_gen());
+        match rc {
             sys::GHOSTTY_SUCCESS => Ok(true),
             sys::GHOSTTY_NO_VALUE => Ok(false),
             other => Err(check(other).unwrap_err()),
         }
     }
 
-    pub(crate) fn select_prev(&mut self) -> Result<bool> {
-        match unsafe { sys::ghostty_search_select_prev(self.raw) } {
+    pub(crate) fn select_prev(&mut self, term: &mut Terminal) -> Result<bool> {
+        self.ensure_owner(term)?;
+        let rc = unsafe { sys::ghostty_search_select_prev(self.raw) };
+        term.bump_mutation_gen();
+        self.synced_gen = Some(term.mutation_gen());
+        match rc {
             sys::GHOSTTY_SUCCESS => Ok(true),
             sys::GHOSTTY_NO_VALUE => Ok(false),
             other => Err(check(other).unwrap_err()),
@@ -137,7 +179,8 @@ impl Search {
         (rc == sys::GHOSTTY_SUCCESS).then_some(idx)
     }
 
-    pub(crate) fn selected_match(&self) -> Option<RawSelection> {
+    pub(crate) fn selected_match<'a>(&self, term: &'a Terminal) -> Result<Option<Selection<'a>>> {
+        self.ensure_synced(term)?;
         let mut raw = sys::GhosttySelection::default();
         let rc = unsafe {
             sys::ghostty_search_get(
@@ -146,18 +189,68 @@ impl Search {
                 (&raw mut raw).cast(),
             )
         };
-        (rc == sys::GHOSTTY_SUCCESS).then_some(RawSelection { raw })
+        match rc {
+            sys::GHOSTTY_SUCCESS => Ok(Some(term.wrap_selection(raw))),
+            sys::GHOSTTY_NO_VALUE => Ok(None),
+            other => Err(check(other).unwrap_err()),
+        }
     }
 
-    pub(crate) fn matches(&self) -> Result<Vec<RawSelection>> {
-        self.read_selection_buffer(sys::GHOSTTY_SEARCH_DATA_MATCHES)
+    pub(crate) fn selected_match_span(
+        &self,
+        term: &Terminal,
+        tag: GridPointTag,
+    ) -> Result<Option<SelectionSpan>> {
+        let Some(sel) = self.selected_match(term)? else {
+            return Ok(None);
+        };
+        term.selection_span(&sel, tag)
     }
 
-    pub(crate) fn viewport_matches(&self) -> Result<Vec<RawSelection>> {
-        self.read_selection_buffer(sys::GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES)
+    pub(crate) fn matches<'a>(&self, term: &'a Terminal) -> Result<Vec<Selection<'a>>> {
+        self.read_selection_buffer(term, sys::GHOSTTY_SEARCH_DATA_MATCHES)
     }
 
-    fn read_selection_buffer(&self, key: sys::GhosttySearchData) -> Result<Vec<RawSelection>> {
+    pub(crate) fn viewport_matches<'a>(&self, term: &'a Terminal) -> Result<Vec<Selection<'a>>> {
+        self.read_selection_buffer(term, sys::GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES)
+    }
+
+    pub(crate) fn matches_spans(
+        &self,
+        term: &Terminal,
+        tag: GridPointTag,
+    ) -> Result<Vec<SelectionSpan>> {
+        let sels = self.matches(term)?;
+        let mut out = Vec::with_capacity(sels.len());
+        for sel in sels {
+            if let Some(span) = term.selection_span(&sel, tag)? {
+                out.push(span);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn viewport_matches_spans(
+        &self,
+        term: &Terminal,
+        tag: GridPointTag,
+    ) -> Result<Vec<SelectionSpan>> {
+        let sels = self.viewport_matches(term)?;
+        let mut out = Vec::with_capacity(sels.len());
+        for sel in sels {
+            if let Some(span) = term.selection_span(&sel, tag)? {
+                out.push(span);
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_selection_buffer<'a>(
+        &self,
+        term: &'a Terminal,
+        key: sys::GhosttySearchData,
+    ) -> Result<Vec<Selection<'a>>> {
+        self.ensure_synced(term)?;
         let mut query = sys::GhosttySelectionBuffer {
             ptr: ptr::null_mut(),
             cap: 0,
@@ -175,7 +268,10 @@ impl Search {
                 };
                 check(unsafe { sys::ghostty_search_get(self.raw, key, (&raw mut filled).cast()) })?;
                 buf.truncate(filled.len);
-                Ok(buf.into_iter().map(|raw| RawSelection { raw }).collect())
+                Ok(buf
+                    .into_iter()
+                    .map(|raw| term.wrap_selection(raw))
+                    .collect())
             }
             other => Err(check(other).unwrap_err()),
         }

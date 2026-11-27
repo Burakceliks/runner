@@ -208,6 +208,23 @@ impl KeyEncoder {
         utf8: &str,
         unshifted_codepoint: u32,
     ) -> Result<Vec<u8>> {
+        // `ghostty_key_event_set_utf8` borrows the byte slice until replaced or freed;
+        // always clear it before returning so `self.event` never retains a dangling pointer.
+        struct ClearUtf8Guard(sys::GhosttyKeyEvent);
+        impl Drop for ClearUtf8Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    sys::ghostty_key_event_set_utf8(
+                        self.0,
+                        sys::GhosttyString {
+                            ptr: ptr::null(),
+                            len: 0,
+                        },
+                    );
+                }
+            }
+        }
+
         unsafe {
             check(sys::ghostty_key_event_set_action(self.event, action))?;
             check(sys::ghostty_key_event_set_key(self.event, key))?;
@@ -216,6 +233,9 @@ impl KeyEncoder {
                 self.event,
                 consumed_mods,
             ))?;
+        }
+        let _clear_utf8 = ClearUtf8Guard(self.event);
+        unsafe {
             check(sys::ghostty_key_event_set_utf8(
                 self.event,
                 sys::GhosttyString {
