@@ -5700,13 +5700,16 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "base64",
+ "ghostty-vt-sys",
  "log",
+ "png 0.18.1",
  "regex",
  "regex-syntax",
  "runner-core",
  "serde",
  "serde_json",
  "tempfile",
+ "tracing",
  "unicode-width",
 ]
 
