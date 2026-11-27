@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthChar as _;
 
 use crate::screen::{ScreenGuard, ScreenView};
 use crate::types::{CellFlags, Column, FindMatch, GridPoint, Line};
-use crate::vt::Terminal as VtTerminal;
+use crate::vt::{ActiveScreen, Terminal as VtTerminal};
 
 /// Counts past this many read as "1000+".
 pub const MATCH_LIMIT: usize = 1000;
@@ -505,27 +505,113 @@ fn locate_view(view: &ScreenView<'_>, regex: &Regex, carried: &FindMatch) -> Opt
     newest_at_or_above_view(view, regex, carried.start.line)
 }
 
-/// Measures how far active-screen content moved up across one VT write using
-/// `libghostty-vt`'s native per-screen upward scroll-row counter
-/// (`GHOSTTY_TERMINAL_DATA_SCROLL_UP_ROWS`), without any Rust VT byte scanner.
-pub(crate) struct ScrollTrack;
+#[derive(Clone, Copy, Debug)]
+struct ScreenEpochState {
+    screen_gen: u64,
+    epoch: u64,
+    base_rows: u64,
+    last_rows: u64,
+}
 
-impl ScrollTrack {
-    pub(crate) fn write_and_track(
+/// Tracks per-screen upward scroll counts using `libghostty-vt`'s native
+/// `GHOSTTY_TERMINAL_DATA_SCROLL_UP_ROWS` and `GHOSTTY_TERMINAL_DATA_SCREEN_GENERATION`,
+/// without any Rust VT byte scanner.
+///
+/// Primary and alternate screens keep independent epochs: a primary mark stays
+/// incomparable while the alternate screen is active, then compares identically
+/// when the same primary screen returns regardless of PTY chunk boundaries.
+/// True invalidations (resize, reattach/resync, or physical screen reset /
+/// replacement changing `screen_generation`) allocate a fresh epoch rather than
+/// subtracting unrelated counters.
+#[derive(Default)]
+pub(crate) struct ScreenScrollTracker {
+    next_epoch: u64,
+    screens: [Option<ScreenEpochState>; 2],
+    current: ScrollMark,
+}
+
+impl ScreenScrollTracker {
+    fn slot(screen: ActiveScreen) -> usize {
+        match screen {
+            ActiveScreen::Primary => 0,
+            ActiveScreen::Alternate => 1,
+        }
+    }
+
+    pub(crate) fn new(term: &VtTerminal) -> Self {
+        let mut tracker = Self::default();
+        tracker.sync(term);
+        tracker
+    }
+
+    pub(crate) fn mark(&self) -> ScrollMark {
+        self.current
+    }
+
+    pub(crate) fn reset(&mut self, term: &VtTerminal) {
+        self.screens = [None, None];
+        self.sync(term);
+    }
+
+    pub(crate) fn measure_write(
         term: &mut VtTerminal,
         bytes: &[u8],
         mut feed: impl FnMut(&mut VtTerminal, &[u8]),
     ) -> Option<usize> {
-        if bytes.is_empty() {
-            return Some(0);
+        let before_screen = term.active_screen();
+        let before_gen = term.screen_generation();
+        let before_rows = term.scroll_up_rows();
+        if !bytes.is_empty() {
+            feed(term, bytes);
         }
-        let started_screen = term.active_screen();
-        let before = term.scroll_up_rows();
-        feed(term, bytes);
-        if term.active_screen() != started_screen {
-            return None;
+        let after_screen = term.active_screen();
+        let after_gen = term.screen_generation();
+        let after_rows = term.scroll_up_rows();
+        if after_screen == before_screen && after_gen == before_gen {
+            Some(usize::try_from(after_rows.saturating_sub(before_rows)).unwrap_or(usize::MAX))
+        } else {
+            None
         }
-        Some(usize::try_from(term.scroll_up_rows().wrapping_sub(before)).unwrap_or(usize::MAX))
+    }
+
+    pub(crate) fn write_and_track(
+        &mut self,
+        term: &mut VtTerminal,
+        bytes: &[u8],
+        feed: impl FnMut(&mut VtTerminal, &[u8]),
+    ) -> Option<usize> {
+        let moved = Self::measure_write(term, bytes, feed);
+        self.sync(term);
+        moved
+    }
+
+    fn sync(&mut self, term: &VtTerminal) {
+        let idx = Self::slot(term.active_screen());
+        let screen_gen = term.screen_generation();
+        let rows = term.scroll_up_rows();
+        let state = match self.screens[idx] {
+            Some(mut existing)
+                if existing.screen_gen == screen_gen && rows >= existing.last_rows =>
+            {
+                existing.last_rows = rows;
+                existing
+            }
+            _ => {
+                let epoch = self.next_epoch;
+                self.next_epoch = self.next_epoch.wrapping_add(1);
+                ScreenEpochState {
+                    screen_gen,
+                    epoch,
+                    base_rows: rows,
+                    last_rows: rows,
+                }
+            }
+        };
+        self.screens[idx] = Some(state);
+        self.current = ScrollMark {
+            epoch: state.epoch,
+            lines: rows.saturating_sub(state.base_rows),
+        };
     }
 }
 

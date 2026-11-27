@@ -581,6 +581,7 @@ fn parse_style_entry(buf: &[u8]) -> (CellSnapshot, vt::Style) {
                 has_text: false,
                 has_styling: true,
                 has_hyperlink: false,
+                protected: false,
                 bg_palette: None,
                 bg_rgb: None,
             },

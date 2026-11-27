@@ -178,7 +178,7 @@ impl Terminal {
         self.invalidate_caches();
         let was_held = self.render_hold_active;
         let moved = if track_scroll {
-            crate::terminal::find::ScrollTrack::write_and_track(
+            crate::terminal::find::ScreenScrollTracker::measure_write(
                 &mut self.term,
                 bytes,
                 |term, slice| term.vt_write(slice),

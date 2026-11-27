@@ -484,6 +484,7 @@ pub fn reset(self: *Screen) void {
     }
 
     // Reset our basic state
+    self.scroll_up_rows = 0;
     self.saved_cursor = null;
     self.charset = .{};
     self.kitty_keyboard = .{};

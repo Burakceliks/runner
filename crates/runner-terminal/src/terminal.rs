@@ -686,7 +686,7 @@ struct MirrorActor {
     selection: Option<SelectionState>,
     visible_scanner: VisibleTextScanner,
     last_visible_text_hash: Option<u64>,
-    scroll_mark: find::ScrollMark,
+    scroll_tracker: find::ScreenScrollTracker,
 }
 
 fn mirror_vt_config(cols: u16, rows: u16, scrollback: usize) -> TerminalConfig {
@@ -826,7 +826,7 @@ impl MirrorActor {
         let scheduled = self.render_hold_deadline.is_some() || self.burst.deadline().is_some();
         *self.shared.sync_snapshot.lock().unwrap() =
             (self.render_hold_deadline, self.held_sync_bytes, scheduled);
-        *self.shared.scroll_mark.lock().unwrap() = self.scroll_mark;
+        *self.shared.scroll_mark.lock().unwrap() = self.scroll_tracker.mark();
         *self.shared.selection_kind.lock().unwrap() = self.selection.map(|s| s.kind);
         *self.shared.size.lock().unwrap() = (self.term.cols(), self.term.rows());
     }
@@ -882,20 +882,23 @@ impl MirrorActor {
         let mut pre_hold_screen: Option<ScreenData> = None;
         let render_state = &mut self.render_state;
         let default_cursor_hidden = self.default_cursor_hidden;
-        let moved = find::ScrollTrack::write_and_track(&mut self.term, bytes, |term, slice| {
-            let captured = term.vt_write_capturing_hold(slice, render_state, default_cursor_hidden);
-            let slice_effects = term.take_effects();
-            if slice_effects
-                .iter()
-                .any(|e| matches!(e, TerminalEffect::RenderHold(false)))
-            {
-                pre_hold_screen = None;
-            }
-            if let Some(screen) = captured {
-                pre_hold_screen = Some(screen);
-            }
-            effects.extend(slice_effects);
-        });
+        let moved = self
+            .scroll_tracker
+            .write_and_track(&mut self.term, bytes, |term, slice| {
+                let captured =
+                    term.vt_write_capturing_hold(slice, render_state, default_cursor_hidden);
+                let slice_effects = term.take_effects();
+                if slice_effects
+                    .iter()
+                    .any(|e| matches!(e, TerminalEffect::RenderHold(false)))
+                {
+                    pre_hold_screen = None;
+                }
+                if let Some(screen) = captured {
+                    pre_hold_screen = Some(screen);
+                }
+                effects.extend(slice_effects);
+            });
         self.term.clamp_kitty_keyboard_flags();
 
         if let Some(lines) = moved.filter(|lines| *lines > 0) {
@@ -904,7 +907,6 @@ impl MirrorActor {
                 let _ = self.term.scroll_viewport(ScrollViewport::Delta(delta));
             }
         }
-        self.scroll_mark.advance(moved);
 
         let mut held_now = was_held;
         for effect in effects {
@@ -1318,7 +1320,7 @@ impl MirrorActor {
                 }
             }
         }
-        self.scroll_mark.rebuild();
+        self.scroll_tracker.reset(&self.term);
         self.publish_live_viewport(!had_synced_view);
         Ok(())
     }
@@ -1447,9 +1449,6 @@ impl MirrorActor {
     fn resize_local(&mut self, cols: u16, rows: u16) {
         let old = (self.term.cols(), self.term.rows());
         let rows_changed = old.1 != rows;
-        if old != (cols, rows) {
-            self.scroll_mark.rebuild();
-        }
         let was_held = self.render_hold_deadline.is_some();
         let _ = self.term.resize(cols, rows, 0, 0);
         // `ghostty_terminal_resize` emits a synthetic RenderHold(false); keep any
@@ -1458,6 +1457,9 @@ impl MirrorActor {
         if was_held {
             let _ = self.term.set_mode(vt::dec_mode(2026), true);
             let _ = self.term.take_effects();
+        }
+        if old != (cols, rows) {
+            self.scroll_tracker.reset(&self.term);
         }
         if rows_changed {
             let _ = self.term.clear_selection();
@@ -2376,6 +2378,7 @@ impl TerminalMirror {
                         true,
                     )?;
                     let render_state = RenderState::new()?;
+                    let scroll_tracker = find::ScreenScrollTracker::new(&term);
                     Ok(MirrorActor {
                         term,
                         render_state,
@@ -2402,7 +2405,7 @@ impl TerminalMirror {
                         selection: None,
                         visible_scanner: VisibleTextScanner::default(),
                         last_visible_text_hash: None,
-                        scroll_mark: find::ScrollMark::default(),
+                        scroll_tracker,
                     })
                 })();
                 let mut actor = match init {

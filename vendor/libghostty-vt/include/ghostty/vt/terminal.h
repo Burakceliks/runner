@@ -3149,6 +3149,16 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * Output type: uint64_t *
    */
   GHOSTTY_TERMINAL_DATA_SCROLL_UP_ROWS = 43,
+
+  /**
+   * Monotonic generation of the active screen allocation. Changes whenever the
+   * active screen is replaced or reset (for example on RIS / full reset or
+   * alternate-screen reallocation), so callers comparing scroll counts across
+   * writes never subtract counters from different screen lifetimes.
+   *
+   * Output type: uint64_t *
+   */
+  GHOSTTY_TERMINAL_DATA_SCREEN_GENERATION = 44,
   GHOSTTY_TERMINAL_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyTerminalData;
 

@@ -4847,7 +4847,6 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     }
     struct SlowMetadataTransport {
         gate: Mutex<Option<(Sender<()>, mpsc::Receiver<()>)>>,
-        metadata_calls: AtomicUsize,
         attaches: AtomicUsize,
         queues: Mutex<Vec<Arc<PushQueue>>>,
     }
@@ -4858,7 +4857,6 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
                 let _ = entered.send(());
                 let _ = release.recv_timeout(Duration::from_secs(5));
             }
-            self.metadata_calls.fetch_add(1, Ordering::SeqCst);
             Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
         }
         fn subscribe(&self) -> Box<dyn EventSubscription> {
@@ -4896,7 +4894,6 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     let (release_tx, release_rx) = mpsc::channel();
     let transport = Arc::new(SlowMetadataTransport {
         gate: Mutex::new(None),
-        metadata_calls: AtomicUsize::new(0),
         attaches: AtomicUsize::new(0),
         queues: Mutex::new(Vec::new()),
     });
@@ -4945,7 +4942,10 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     assert_eq!(transport.attaches.load(Ordering::SeqCst), 2);
 
     // Under sustained output traffic on a held DEC 2026 frame, the hold deadline
-    // must flush before draining the remaining queued backlog.
+    // must flush before draining the remaining queued backlog. Arm Gate 1 BEFORE
+    // sending the frame that starts the hold so the actor freezes inside
+    // `refresh_metadata()` on seq 201 and the hold cannot expire before we read
+    // its deadline or enqueue the backlog.
     assert!(wait_until(Duration::from_secs(2), || {
         transport
             .queues
@@ -4960,33 +4960,24 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
         .unwrap()
         .clone()
         .unwrap();
-    let calls_before_201 = transport.metadata_calls.load(Ordering::SeqCst);
-    assert!(sink2(Some(TerminalFrame::Output {
-        seq: 201,
-        bytes: b"\r\n\x1b[?2026hHELD".to_vec(),
-    })));
-    assert!(wait_until(Duration::from_secs(2), || {
-        mirror.sync_state().0.is_some()
-            && mirror.output_activity().last_seq == 201
-            && transport.metadata_calls.load(Ordering::SeqCst) > calls_before_201
-    }));
-    let deadline = mirror.sync_state().0.unwrap();
-
-    // Pause the actor inside `refresh_metadata()` on seq 202 while queuing a
-    // multi-slice backlog (`seq 203..=240`) into the bounded push mailbox.
     let (gate1_entered_tx, gate1_entered_rx) = mpsc::channel();
     let (gate1_release_tx, gate1_release_rx) = mpsc::channel();
     *transport.gate.lock().unwrap() = Some((gate1_entered_tx, gate1_release_rx));
     assert!(sink2(Some(TerminalFrame::Output {
-        seq: 202,
-        bytes: b".".to_vec(),
+        seq: 201,
+        bytes: b"\r\n\x1b[?2026hHELD".to_vec(),
     })));
     gate1_entered_rx
         .recv_timeout(Duration::from_secs(5))
         .unwrap();
+    assert_eq!(mirror.output_activity().last_seq, 201);
+    let deadline = mirror
+        .sync_state()
+        .0
+        .expect("hold deadline must be live while actor is frozen at Gate 1");
 
     const BACKLOG_END: u64 = 240;
-    for seq in 203..=BACKLOG_END {
+    for seq in 202..=BACKLOG_END {
         assert!(sink2(Some(TerminalFrame::Output {
             seq,
             bytes: b".".to_vec(),
@@ -4994,7 +4985,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     }
 
     // Wait for the real hold deadline to become overdue while the actor is held
-    // at Gate 1 with `seq 203..=240` queued ahead of it.
+    // at Gate 1 with `seq 202..=240` queued ahead of it.
     let remaining = deadline.saturating_duration_since(Instant::now());
     if !remaining.is_zero() {
         let (_never_tx, wait_rx) = mpsc::channel::<()>();
@@ -5100,35 +5091,78 @@ fn scroll_mark_is_split_invariant_across_su_rep_dl_alt_and_zero_scrollback() {
         }
     }
 
-    // 4. Temporary alternate-screen excursion inside one write isolates alt
-    //    scrolls from primary's counter; splits landing inside alt rebuild epoch.
+    // 4. Temporary alternate-screen excursion is split-invariant at every byte
+    //    offset: primary marks are incomparable (`None`) while alternate is
+    //    active, and report the exact same surviving primary mark and 5 rows
+    //    once the same primary screen returns.
     let prefix = b"\x1b[4;1H\n\n";
-    let alt_excursion = b"\x1b[?1049h\x1b[4;1H\x1b[2S\x1b[2S\x1b[2S\x1b[?1049l";
+    let alt_enter = b"\x1b[?1049h";
+    let alt_body = b"\x1b[4;1H\x1b[2S\x1b[2S\x1b[2S";
+    let alt_exit = b"\x1b[?1049l";
     let suffix = b"\x1b[4;1H\n\n\n";
     let mut excursion_stream = Vec::new();
     excursion_stream.extend_from_slice(prefix);
-    excursion_stream.extend_from_slice(alt_excursion);
+    excursion_stream.extend_from_slice(alt_enter);
+    excursion_stream.extend_from_slice(alt_body);
+    excursion_stream.extend_from_slice(alt_exit);
     excursion_stream.extend_from_slice(suffix);
+    let alt_active_start = prefix.len() + alt_enter.len();
+    let alt_active_end = alt_active_start + alt_body.len() + alt_exit.len();
     for sb in [0usize, 100] {
         // Whole stream in one write: 2 + 3 = 5 primary rows; 6 alt rows excluded.
         let (_, total) = run_split(b"", &excursion_stream, 0, 20, 4, sb);
         assert_eq!(total, Some(5), "alt excursion whole sb={sb}");
         for split in 0..=excursion_stream.len() {
             let (after_first, total) = run_split(b"", &excursion_stream, split, 20, 4, sb);
-            if after_first.is_some() {
+            if split >= alt_active_start && split < alt_active_end {
                 assert_eq!(
-                    total,
-                    Some(5),
-                    "alt excursion primary split={split} sb={sb}"
+                    after_first, None,
+                    "primary mark must be incomparable while alternate is active (split={split}, sb={sb})"
                 );
-            } else {
-                // Split ended on alternate screen, so epoch rebuilt.
-                assert_eq!(total, None, "alt excursion mid-alt split={split} sb={sb}");
             }
+            assert_eq!(
+                total,
+                Some(5),
+                "surviving primary mark must be split-invariant at split={split} sb={sb}"
+            );
         }
-        // Ending on alternate screen always invalidates primary scroll marks.
+        // Ending on alternate screen keeps primary marks incomparable.
         let (_, end_alt) = run_split(b"", b"\x1b[4;1H\n\x1b[?1049h\x1b[2S", 0, 20, 4, sb);
         assert_eq!(end_alt, None, "end on alt sb={sb}");
+    }
+
+    // 5. Physical screen reset / replacement (`RIS`, ESC c) starts a fresh
+    //    generation for both primary and a freshly reallocated alternate screen
+    //    rather than subtracting unrelated counters.
+    {
+        let (mirror, _tx, _) = scripted_mirror(false);
+        mirror.resize_local(20, 4);
+        mirror.test_feed(1, b"\x1b[4;1H\n\n");
+        let pri_before_ris = mirror.scroll_mark();
+        mirror.test_feed(2, b"\x1b[?1049h\x1b[2S");
+        let alt_before_ris = mirror.scroll_mark();
+        assert_eq!(pri_before_ris.moved_since(alt_before_ris), None);
+
+        // Single write: RIS destroys alternate and resets primary, then enters a
+        // brand-new alternate screen whose native counter starts at 0.
+        mirror.test_feed(3, b"\x1bc\x1b[?1049h");
+        let alt_after_ris = mirror.scroll_mark();
+        assert_eq!(
+            alt_before_ris.moved_since(alt_after_ris),
+            None,
+            "replaced alternate screen must get a new epoch instead of subtracting 0 - 2"
+        );
+        assert_eq!(alt_after_ris.lines, 0);
+        mirror.test_feed(4, b"\x1b[2S");
+        assert_eq!(alt_after_ris.moved_since(mirror.scroll_mark()), Some(2));
+
+        // Returning to the reset primary screen also has a new epoch relative
+        // to the pre-RIS primary mark.
+        mirror.test_feed(5, b"\x1b[?1049l");
+        let pri_after_ris = mirror.scroll_mark();
+        assert_eq!(pri_before_ris.moved_since(pri_after_ris), None);
+        mirror.test_feed(6, b"\x1b[4;1H\n\n\n");
+        assert_eq!(pri_after_ris.moved_since(mirror.scroll_mark()), Some(3));
     }
 }
 
@@ -5177,6 +5211,36 @@ fn companion_vt_preserves_saved_pending_wrap_charsets_overline_and_primary_origi
             b"1234\x1b[2;3r\x1b[?6h\x1b[2;3H\x1b[?1049hALT",
             b"\x1b[?1049lZ",
         ),
+        (
+            "primary-origin-changed-while-alt",
+            b"AB\x1b[1;2r\x1b[?6h\x1b[1;1H\x1b[?1049hALT\x1b[3;4r",
+            b"\x1b[?1049lZ",
+        ),
+        (
+            "saved-origin-margins-changed-primary",
+            b"AB\x1b[1;2r\x1b[?6h\x1b[1;1H\x1b7\x1b[3;4r",
+            b"\x1b8Z",
+        ),
+        (
+            "saved-link",
+            b"12345678\x1b7\x1b[2;1H\x1b]8;id=after;https://example.org/a\x1b\\",
+            b"L\x1b8Z",
+        ),
+        (
+            "saved-bg",
+            b"\x1b[42m12345678\x1b7\x1b[2;1H\x1b[0m",
+            b"\x1b8Z",
+        ),
+        (
+            "saved-empty-bg",
+            b"\x1b[42m12345678\x1b7\x1b[1;8H\x1b[X\x1b[2;1H",
+            b"\x1b8Z",
+        ),
+        (
+            "saved-protected",
+            b"\x1b[1\"q12345678\x1b7\x1b[2;1H\x1b[0\"q",
+            b"\x1b8Z",
+        ),
         ("saved-DEC-line", b"\x1b(0\x1b7\x1b(B", b"\x1b8qx"),
         ("saved-ascii", b"\x1b(B\x1b7\x1b(0", b"\x1b8qx"),
         ("active-DEC", b"\x1b7\x1b(0", b"qx"),
@@ -5187,20 +5251,77 @@ fn companion_vt_preserves_saved_pending_wrap_charsets_overline_and_primary_origi
         let model =
             TerminalModel::new(Arc::new(Host), name.into(), 8, 4, ModelOptions::default()).unwrap();
         model.feed_output(1, init);
+        let bin_snap = model.snapshot(1);
         let vt_snap = model.snapshot_with_history(1, 0);
+        let mut reference = crate::replay::Terminal::from_snapshot(&bin_snap).unwrap();
         let mut remote = crate::replay::Terminal::from_snapshot(&vt_snap).unwrap();
+        let assert_attr_rows = name != "cursor-wrap-park";
+        if assert_attr_rows {
+            assert_eq!(
+                remote.snapshot_state().active_grid.rows,
+                reference.snapshot_state().active_grid.rows,
+                "{name}: pre-follow cell attributes mismatch"
+            );
+        }
         assert_eq!(
             remote.screen().visible_lines(),
             model.visible_lines(),
             "{name}: pre-follow lines mismatch"
         );
         model.feed_output(2, follow);
+        reference.advance(follow);
         remote.advance(follow);
         assert_eq!(
             remote.screen().visible_lines(),
             model.visible_lines(),
             "{name}: post-follow lines mismatch"
         );
+        assert_eq!(
+            remote.snapshot_state().active_grid.rows,
+            reference.snapshot_state().active_grid.rows,
+            "{name}: post-follow cell attributes mismatch"
+        );
+        for w in model.stop_workers() {
+            w.join().unwrap();
+        }
+    }
+
+    // Verify protected cell bit survives pending-wrap replay independently of active DECSCA.
+    {
+        let model = TerminalModel::new(
+            Arc::new(Host),
+            "saved-protected-bit".into(),
+            8,
+            4,
+            ModelOptions::default(),
+        )
+        .unwrap();
+        model.feed_output(1, b"\x1b[1\"q12345678\x1b7\x1b[2;1H\x1b[0\"q");
+        let vt_snap = model.snapshot_with_history(1, 0);
+        let mut remote_vt = crate::vt::Terminal::new(&crate::vt::TerminalConfig {
+            cols: 8,
+            rows: 4,
+            ..crate::vt::TerminalConfig::default()
+        })
+        .unwrap();
+        remote_vt.vt_write(&vt_snap.bytes);
+        let cell = remote_vt
+            .grid_ref(crate::vt::GridPointTag::Active, 7, 0)
+            .unwrap()
+            .cell()
+            .unwrap();
+        assert!(
+            cell.protected,
+            "margin cell must retain its DECSCA protected bit after pending-wrap replay"
+        );
+        // Active DECSCA remains unprotected (`0"q`) for subsequent writes before DECRC.
+        remote_vt.vt_write(b"U");
+        let active_cell = remote_vt
+            .grid_ref(crate::vt::GridPointTag::Active, 0, 1)
+            .unwrap()
+            .cell()
+            .unwrap();
+        assert!(!active_cell.protected);
         for w in model.stop_workers() {
             w.join().unwrap();
         }

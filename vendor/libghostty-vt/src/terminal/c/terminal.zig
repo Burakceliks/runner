@@ -2008,6 +2008,7 @@ pub const TerminalData = enum(c_int) {
     mouse_shape = 41,
     memory_usage = 42,
     scroll_up_rows = 43,
+    screen_generation = 44,
 
     _,
 
@@ -2046,7 +2047,10 @@ pub const TerminalData = enum(c_int) {
             .color_cursor_default,
             => color.RGB.C,
             .color_palette, .color_palette_default => color.PaletteC,
-            .kitty_image_storage_limit, .scroll_up_rows => u64,
+            .kitty_image_storage_limit,
+            .scroll_up_rows,
+            .screen_generation,
+            => u64,
             .kitty_image_medium_file,
             .kitty_image_medium_shared_mem,
             => bool,
@@ -2195,6 +2199,7 @@ fn getTyped(
             lib.sizedWrite(out, .init(t));
         },
         .scroll_up_rows => out.* = t.screens.active.scroll_up_rows,
+        .screen_generation => out.* = @intCast(t.screens.generation(t.screens.active_key)),
         _ => comptime unreachable,
     }
 

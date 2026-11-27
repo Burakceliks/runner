@@ -279,6 +279,7 @@ pub(crate) struct CellInfo {
     pub(crate) has_text: bool,
     pub(crate) has_styling: bool,
     pub(crate) has_hyperlink: bool,
+    pub(crate) protected: bool,
     pub(crate) bg_palette: Option<u8>,
     pub(crate) bg_rgb: Option<Rgb>,
 }
@@ -291,6 +292,7 @@ impl CellInfo {
         let mut has_text = false;
         let mut has_styling = false;
         let mut has_hyperlink = false;
+        let mut protected = false;
         unsafe {
             sys::ghostty_cell_get(
                 raw,
@@ -317,6 +319,11 @@ impl CellInfo {
                 raw,
                 sys::GHOSTTY_CELL_DATA_HAS_HYPERLINK,
                 (&raw mut has_hyperlink).cast(),
+            );
+            sys::ghostty_cell_get(
+                raw,
+                sys::GHOSTTY_CELL_DATA_PROTECTED,
+                (&raw mut protected).cast(),
             );
         }
         let content_tag = match tag {
@@ -364,6 +371,7 @@ impl CellInfo {
             has_text,
             has_styling,
             has_hyperlink,
+            protected,
             bg_palette,
             bg_rgb,
         }
@@ -1636,6 +1644,18 @@ impl Terminal {
         rows
     }
 
+    pub(crate) fn screen_generation(&self) -> u64 {
+        let mut generation: u64 = 0;
+        unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_SCREEN_GENERATION,
+                (&raw mut generation).cast(),
+            );
+        }
+        generation
+    }
+
     /// Fast zero-allocation, short-circuiting check whether any cell on the
     /// active screen carries non-whitespace, non-control visible text.
     pub(crate) fn active_has_visible_text(&self) -> bool {
@@ -1898,6 +1918,7 @@ impl Terminal {
         let extras_without_kitty =
             sys::GHOSTTY_FORMATTER_EXTRAS_ALL & !sys::GHOSTTY_FORMATTER_EXTRA_KITTY_KEYBOARD;
 
+        let rows = self.rows();
         let mut out = if self.active_screen() == ActiveScreen::Alternate {
             self.format_dual_screen_vt(
                 &blob,
@@ -1915,11 +1936,22 @@ impl Terminal {
                 if alt.saved_cursor_present || !alt.kitty_stack.is_empty() {
                     bytes.extend_from_slice(b"\x1b[?1047h");
                     if alt.saved_cursor_present {
-                        let alt_saved_pending = alt
-                            .saved_cursor
-                            .input_needs_wrap
-                            .then_some(PendingWrapReplay::Blank);
-                        emit_saved_cursor_vt(&mut bytes, alt, 0, false, alt_saved_pending.as_ref());
+                        let alt_saved_pending =
+                            alt.saved_cursor
+                                .input_needs_wrap
+                                .then(|| PendingWrapReplay::Blank {
+                                    style: Style::default(),
+                                    protected: false,
+                                });
+                        emit_saved_cursor_vt(
+                            &mut bytes,
+                            alt,
+                            0,
+                            rows.saturating_sub(1),
+                            rows,
+                            false,
+                            alt_saved_pending.as_ref(),
+                        );
                     }
                     emit_kitty_stack_vt(&mut bytes, &alt.kitty_stack);
                     bytes.extend_from_slice(b"\x1b[?1047l");
@@ -1940,6 +1972,8 @@ impl Terminal {
                     &mut bytes,
                     primary_meta,
                     scroll_top,
+                    parsed.scroll_bottom,
+                    rows,
                     origin_active,
                     saved_pending.as_ref(),
                 );
@@ -1978,7 +2012,6 @@ impl Terminal {
         origin_active: bool,
         extras_without_kitty: sys::GhosttyFormatterExtras,
     ) -> Result<Vec<u8>> {
-        use std::io::Write as _;
         let decode_cfg = TerminalConfig {
             cols: self.cols(),
             rows: self.rows(),
@@ -2007,9 +2040,9 @@ impl Terminal {
         let _ = primary.take_effects();
         let _ = primary.set_mode(dec_mode(7), true);
 
+        let rows = self.rows();
         let mut out =
             primary.format_active_screen_vt_inner(history, sys::GHOSTTY_FORMATTER_EXTRAS_NONE)?;
-        let custom_margins = scroll_top != 0 || scroll_bottom != self.rows().saturating_sub(1);
         let alt_1049 = self.mode(dec_mode(1049));
         let primary_pending = primary.format_pending_wrap_cell_at(
             primary_meta.cursor.point,
@@ -2017,22 +2050,18 @@ impl Terminal {
         );
 
         if alt_1049 {
-            // `CSI ? 1049 h` executes `saveCursor()` on primary before entering
-            // alternate, capturing primary's cursor, pending_wrap, pen, charsets
-            // and current DECOM. Prime DECOM + DECSTBM before positioning primary
-            // so `1049h` saves the exact origin-mode coordinate and flag.
+            // Replay starts on full-screen default margins (`0..rows-1`), so
+            // enabling DECOM here captures `saved_cursor_origin = true` while
+            // positioning every absolute row without clamping against margins
+            // that the alternate-screen program later changed.
             let primary_origin = primary_meta.saved_cursor_origin;
-            let primary_scroll_top = if primary_origin { scroll_top } else { 0 };
-            if primary_origin && custom_margins {
-                let _ = write!(out, "\x1b[{};{}r", scroll_top + 1, scroll_bottom + 1);
-            }
             if primary_origin {
                 out.extend_from_slice(b"\x1b[?6h");
             }
             emit_active_cursor_vt(
                 &mut out,
                 primary_meta,
-                primary_scroll_top,
+                0,
                 primary_origin,
                 primary_pending.as_ref(),
                 false,
@@ -2041,17 +2070,9 @@ impl Terminal {
             out.extend_from_slice(b"\x1b[?1049h");
             if primary_origin {
                 out.extend_from_slice(b"\x1b[?6l");
-                if custom_margins {
-                    out.extend_from_slice(b"\x1b[r");
-                }
             }
         } else {
             if primary_meta.saved_cursor_present {
-                let primary_saved_origin = primary_meta.saved_cursor_origin;
-                let primary_saved_scroll_top = if primary_saved_origin { scroll_top } else { 0 };
-                if primary_saved_origin && custom_margins {
-                    let _ = write!(out, "\x1b[{};{}r", scroll_top + 1, scroll_bottom + 1);
-                }
                 let primary_saved_pending = primary.format_pending_wrap_cell_at(
                     primary_meta.saved_cursor.point,
                     primary_meta.saved_cursor.input_needs_wrap,
@@ -2059,13 +2080,12 @@ impl Terminal {
                 emit_saved_cursor_vt(
                     &mut out,
                     primary_meta,
-                    primary_saved_scroll_top,
+                    0,
+                    rows.saturating_sub(1),
+                    rows,
                     false,
                     primary_saved_pending.as_ref(),
                 );
-                if primary_saved_origin && custom_margins {
-                    out.extend_from_slice(b"\x1b[r");
-                }
             }
             emit_active_cursor_vt(
                 &mut out,
@@ -2099,6 +2119,8 @@ impl Terminal {
                     &mut out,
                     alt,
                     scroll_top,
+                    scroll_bottom,
+                    rows,
                     origin_active,
                     alt_saved_pending.as_ref(),
                 );
@@ -2139,7 +2161,24 @@ impl Terminal {
         let gref = self.grid_ref(GridPointTag::Active, x, y)?;
         let cell = gref.cell().ok()?;
         if cell.wide != CellWide::SpacerTail && !cell.has_text {
-            return Some(PendingWrapReplay::Blank);
+            let mut blank_style = gref.style().unwrap_or_default();
+            match cell.content_tag {
+                CellContentTag::BgColorPalette => {
+                    if let Some(idx) = cell.bg_palette {
+                        blank_style.bg = StyleColor::Palette(idx);
+                    }
+                }
+                CellContentTag::BgColorRgb => {
+                    if let Some(rgb) = cell.bg_rgb {
+                        blank_style.bg = StyleColor::Rgb(rgb);
+                    }
+                }
+                _ => {}
+            }
+            return Some(PendingWrapReplay::Blank {
+                style: blank_style,
+                protected: cell.protected,
+            });
         }
         let start_x = if cell.wide == CellWide::SpacerTail {
             x.saturating_sub(1)
@@ -2147,6 +2186,10 @@ impl Terminal {
             x
         };
         let start_ref = self.grid_ref(GridPointTag::Active, start_x, y)?;
+        let protected = start_ref
+            .cell()
+            .map(|c| c.protected)
+            .unwrap_or(cell.protected);
         let end_ref = self.grid_ref(GridPointTag::Active, x, y)?;
         let sel = Selection::new(start_ref, end_ref, false).ok()?;
         let opts = FormatOptions {
@@ -2157,7 +2200,11 @@ impl Terminal {
         };
         self.format_selection(opts, &sel)
             .ok()
-            .map(|vt_bytes| PendingWrapReplay::Cell { start_x, vt_bytes })
+            .map(|vt_bytes| PendingWrapReplay::Cell {
+                start_x,
+                vt_bytes,
+                protected,
+            })
     }
 
     fn format_active_screen_vt(
@@ -2999,8 +3046,15 @@ fn emit_kitty_stack_vt(out: &mut Vec<u8>, stack: &[u8]) {
 }
 
 enum PendingWrapReplay {
-    Cell { start_x: u16, vt_bytes: Vec<u8> },
-    Blank,
+    Cell {
+        start_x: u16,
+        vt_bytes: Vec<u8>,
+        protected: bool,
+    },
+    Blank {
+        style: Style,
+        protected: bool,
+    },
 }
 
 fn emit_sgr_vt(out: &mut Vec<u8>, style: &Style) {
@@ -3100,15 +3154,32 @@ fn emit_cursor_position_vt(
 ) {
     use std::io::Write as _;
     match pending_wrap {
-        Some(PendingWrapReplay::Cell { start_x, vt_bytes }) => {
-            // Reset SGR and GL to ASCII before reprinting the cell so neither
-            // active pen attributes nor DEC Special/British charset alter it.
-            out.extend_from_slice(b"\x1b[0m\x1b(B\x0f");
+        Some(PendingWrapReplay::Cell {
+            start_x,
+            vt_bytes,
+            protected,
+        }) => {
+            // Reset SGR, close any open OSC 8 hyperlink, reset GL to ASCII, and
+            // set DECSCA to the cell's own protection bit before reprinting so
+            // the existing margin cell keeps its exact attributes.
+            out.extend_from_slice(b"\x1b[0m\x1b]8;;\x1b\\\x1b(B\x0f");
+            out.extend_from_slice(if *protected {
+                b"\x1b[1\"q"
+            } else {
+                b"\x1b[0\"q"
+            });
             let _ = write!(out, "\x1b[{};{}H", rel_y + 1, start_x + 1);
             out.extend_from_slice(vt_bytes);
+            out.extend_from_slice(b"\x1b]8;;\x1b\\");
         }
-        Some(PendingWrapReplay::Blank) => {
-            out.extend_from_slice(b"\x1b[0m\x1b(B\x0f");
+        Some(PendingWrapReplay::Blank { style, protected }) => {
+            out.extend_from_slice(b"\x1b]8;;\x1b\\\x1b(B\x0f");
+            out.extend_from_slice(if *protected {
+                b"\x1b[1\"q"
+            } else {
+                b"\x1b[0\"q"
+            });
+            emit_sgr_vt(out, style);
             let _ = write!(out, "\x1b[{};{}H", rel_y + 1, x + 1);
             if preserve_saved_cursor {
                 out.push(b' ');
@@ -3126,16 +3197,26 @@ fn emit_saved_cursor_vt(
     out: &mut Vec<u8>,
     meta: &crate::snapshot::ParsedScreenMeta,
     scroll_top: u16,
+    scroll_bottom: u16,
+    rows: u16,
     origin_active: bool,
     pending_wrap: Option<&PendingWrapReplay>,
 ) {
+    use std::io::Write as _;
     let sc_origin = meta.saved_cursor_origin;
+    let y = meta.saved_cursor.point.line.0.max(0) as u16;
+    let x = meta.saved_cursor.point.column.0 as u16;
+    let custom_margins = scroll_top != 0 || scroll_bottom != rows.saturating_sub(1);
+    let relax_margins = sc_origin && custom_margins;
+    if relax_margins {
+        // Temporarily clear DECSTBM so a cursor saved with DECOM on can be
+        // reconstructed at its exact absolute row even if margins changed later.
+        out.extend_from_slice(b"\x1b[r");
+    }
     if sc_origin != origin_active {
         out.extend_from_slice(if sc_origin { b"\x1b[?6h" } else { b"\x1b[?6l" });
     }
-    let y = meta.saved_cursor.point.line.0.max(0) as u16;
-    let x = meta.saved_cursor.point.column.0 as u16;
-    let rel_y = if sc_origin {
+    let rel_y = if sc_origin && !relax_margins {
         y.saturating_sub(scroll_top)
     } else {
         y
@@ -3153,6 +3234,9 @@ fn emit_saved_cursor_vt(
         b"\x1b[0\"q"
     });
     out.extend_from_slice(b"\x1b7");
+    if relax_margins {
+        let _ = write!(out, "\x1b[{};{}r", scroll_top + 1, scroll_bottom + 1);
+    }
     if sc_origin != origin_active {
         out.extend_from_slice(if origin_active {
             b"\x1b[?6h"

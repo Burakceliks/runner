@@ -5935,7 +5935,9 @@ pub fn fullReset(self: *Terminal) void {
     // Remove alternate screen
     self.screens.remove(self.screens.active.alloc, .alternate);
 
-    // Reset primary screen
+    // Reset primary screen and bump its generation so external observers can
+    // distinguish the reset primary screen from pre-reset scroll counters.
+    self.screens.generations.put(.primary, self.screens.generation(.primary) +% 1);
     self.screens.active.reset();
 
     // Reset our basic state
