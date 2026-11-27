@@ -505,84 +505,132 @@ fn locate_view(view: &ScreenView<'_>, regex: &Regex, carried: &FindMatch) -> Opt
     newest_at_or_above_view(view, regex, carried.start.line)
 }
 
-/// Measures how far active-screen content moved up across one `vt_write` using
+/// Measures how far active-screen content moved up across one VT write using
 /// `libghostty-vt`'s tracked grid references (`grid_ref_tracked.h`), without
 /// needing a custom VT parser proxy.
-pub(crate) struct ScrollTrack {
-    was_alt: bool,
-    has_scrollback: bool,
-    rows: usize,
-    top: Option<TrackedGridRef>,
-    bottom: Option<TrackedGridRef>,
-}
+///
+/// Ordinary writes (`bytes.len() <= chunk_limit`) run as a single `vt_write`.
+/// Only bursts large enough to evict a tracked pin past scrollback are sliced
+/// into bounded chunks so the returned line count stays exact across whole-page
+/// scrollback eviction and mid-burst alternate-screen excursions.
+pub(crate) struct ScrollTrack;
 
 impl ScrollTrack {
-    pub(crate) fn begin(term: &VtTerminal) -> Self {
-        let was_alt = term.active_screen() == ActiveScreen::Alternate;
-        let has_scrollback = !was_alt && !term.scrollback_disabled();
-        let rows = usize::from(term.rows());
-        let top = term.track_grid_ref(GridPointTag::Active, 0, 0).ok();
-        let bottom = (rows > 1)
+    pub(crate) fn write_and_track(
+        term: &mut VtTerminal,
+        bytes: &[u8],
+        mut feed: impl FnMut(&mut VtTerminal, &[u8]),
+    ) -> Option<usize> {
+        if bytes.is_empty() {
+            return Some(0);
+        }
+        let started_screen = term.active_screen();
+        let was_alt = started_screen == ActiveScreen::Alternate;
+        let rows = usize::from(term.rows()).max(1);
+        let cols = usize::from(term.cols()).max(1);
+        let max_lines = if !was_alt && !term.scrollback_disabled() {
+            term.scrollback_max_lines().unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        let has_scrollback = !was_alt && !term.scrollback_disabled() && max_lines > 0;
+        let chunk_limit = if has_scrollback {
+            (max_lines / 2).max(rows.saturating_sub(1)).max(1)
+        } else {
+            let safe = rows.saturating_sub(1).max(1);
+            if bytes.len() <= safe {
+                bytes.len()
+            } else {
+                let line_feeds = bytes
+                    .iter()
+                    .filter(|&&b| matches!(b, b'\n' | 0x0b | 0x0c))
+                    .count();
+                if line_feeds < rows && bytes.len() < cols.saturating_mul(rows) {
+                    bytes.len()
+                } else {
+                    safe
+                }
+            }
+        };
+
+        let mut top = term.track_grid_ref(GridPointTag::Active, 0, 0).ok();
+        let mut bottom = (rows > 1)
             .then(|| {
                 term.track_grid_ref(GridPointTag::Active, 0, (rows - 1) as u32)
                     .ok()
             })
             .flatten();
-        Self {
-            was_alt,
-            has_scrollback,
-            rows,
-            top,
-            bottom,
-        }
-    }
 
-    /// Lines content moved up, or `None` when the active screen switched
-    /// between primary and alternate.
-    pub(crate) fn finish(self, term: &VtTerminal) -> Option<usize> {
-        let now_alt = term.active_screen() == ActiveScreen::Alternate;
-        if now_alt != self.was_alt {
+        let mut total_moved = 0usize;
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            let split = remaining.len().min(chunk_limit);
+            let (chunk, rest) = remaining.split_at(split);
+            remaining = rest;
+            feed(term, chunk);
+            // Tracked refs remain bound to `started_screen` across temporary
+            // alternate-screen excursions (`grid_ref_tracked.h`); wait until
+            // returning to `started_screen` to measure primary-screen movement.
+            if term.active_screen() != started_screen {
+                continue;
+            }
+            let delta =
+                measure_scroll_delta(term, has_scrollback, rows, top.as_ref(), bottom.as_ref());
+            total_moved = total_moved.saturating_add(delta);
+            if !remaining.is_empty() {
+                if let Some(pin) = top.as_mut() {
+                    let _ = pin.set(term, GridPointTag::Active, 0, 0);
+                }
+                if let Some(pin) = bottom.as_mut() {
+                    let _ = pin.set(term, GridPointTag::Active, 0, (rows - 1) as u32);
+                }
+            }
+        }
+
+        if term.active_screen() != started_screen {
             return None;
         }
-        let history = term.scrollback_rows() as i64;
-        if !self.has_scrollback {
-            // Without scrollback (alternate screen or `scrollback == 0`),
-            // full-screen scrolling rotates rows out via `eraseRow(Active(0))`,
-            // leaving a pin on row 0 at `y == 0` while the bottom-row pin
-            // moves up by the scrolled distance.
-            if let Some((_, y)) = self
-                .bottom
-                .as_ref()
-                .and_then(|pin| pin.point(GridPointTag::Screen))
-            {
-                let old_line = (self.rows as i64) - 1;
-                let new_line = i64::from(y) - history;
-                return Some((old_line - new_line).max(0) as usize);
-            }
-            return Some(0);
-        }
-        if let Some((_, y)) = self
-            .top
-            .as_ref()
-            .and_then(|pin| pin.point(GridPointTag::Screen))
-        {
-            let new_line = i64::from(y) - history;
-            return Some((-new_line).max(0) as usize);
-        }
-        if let Some((_, y)) = self
-            .bottom
-            .as_ref()
-            .and_then(|pin| pin.point(GridPointTag::Screen))
-        {
-            let old_line = (self.rows as i64) - 1;
-            let new_line = i64::from(y) - history;
-            return Some((old_line - new_line).max(0) as usize);
-        }
-        Some(
-            term.scrollback_rows()
-                .saturating_add(usize::from(term.rows())),
-        )
+        Some(total_moved)
     }
+}
+
+fn measure_scroll_delta(
+    term: &VtTerminal,
+    has_scrollback: bool,
+    rows: usize,
+    top: Option<&TrackedGridRef>,
+    bottom: Option<&TrackedGridRef>,
+) -> usize {
+    let history = term.scrollback_rows() as i64;
+    if !has_scrollback {
+        // Without scrollback (alternate screen or `scrollback == 0`),
+        // full-screen scrolling rotates rows out via `eraseRow(Active(0))`,
+        // leaving a pin on row 0 at `y == 0` while the bottom-row pin moves up
+        // by the scrolled distance.
+        if let Some((_, y)) = bottom.and_then(|pin| pin.point(GridPointTag::Screen)) {
+            let old_line = (rows as i64) - 1;
+            let new_line = i64::from(y) - history;
+            return (old_line - new_line).max(0) as usize;
+        }
+        return if rows <= 1 {
+            usize::from(
+                top.and_then(|pin| pin.point(GridPointTag::Screen))
+                    .is_none(),
+            )
+        } else {
+            rows
+        };
+    }
+    if let Some((_, y)) = top.and_then(|pin| pin.point(GridPointTag::Screen)) {
+        let new_line = i64::from(y) - history;
+        return (-new_line).max(0) as usize;
+    }
+    if let Some((_, y)) = bottom.and_then(|pin| pin.point(GridPointTag::Screen)) {
+        let old_line = (rows as i64) - 1;
+        let new_line = i64::from(y) - history;
+        return (old_line - new_line).max(0) as usize;
+    }
+    term.scrollback_rows().saturating_add(rows)
 }
 
 /// How far the content has moved up since the terminal was last rebuilt.
@@ -959,11 +1007,9 @@ mod tests {
         assert_eq!(centring_offset(&at(8), 10, 100, 50), Some(0));
     }
 
-    /// Lines `bytes` moved the content, measured via `TrackedGridRef`.
+    /// Lines `bytes` moved the content, measured the way the mirror does.
     fn moved(term: &mut Terminal, bytes: &[u8]) -> Option<usize> {
-        let track = ScrollTrack::begin(term.vt());
-        term.advance(bytes);
-        track.finish(term.vt())
+        term.advance_tracking_scroll(bytes)
     }
 
     /// Feeds the chunks the way the mirror does and carries `found` along.
@@ -1039,12 +1085,38 @@ mod tests {
     }
 
     #[test]
-    fn tracked_scroll_handles_excursions_tabs_reverse_index_and_alt_screen() {
+    fn the_tracker_counts_every_line_past_the_ring_buffers_length() {
+        for burst in [121, 200, 1004, 1008, 1010] {
+            let mut term = term(30, 8, 120);
+            feed(&mut term, &numbered(0..200, "line"));
+            assert_eq!(moved(&mut term, &numbered(0..burst, "more")), Some(burst));
+        }
+    }
+
+    #[test]
+    fn the_tracker_counts_a_synchronized_update_and_skips_the_other_screen() {
         let full = || {
             let mut term = term(30, 8, 120);
             feed(&mut term, &numbered(0..200, "line"));
             term
         };
+        let mut term = full();
+        let mut update = b"\x1b[?2026h".to_vec();
+        update.extend_from_slice(&numbered(0..1010, "more"));
+        update.extend_from_slice(b"\x1b[?2026l");
+        assert_eq!(moved(&mut term, &update), Some(1010));
+        assert!(!term.is_sync_held());
+
+        // An open DEC 2026 update is parsed into the live grid immediately while
+        // `render_hold` keeps the published viewport frozen; stopping sync ends
+        // the hold without duplicating scroll lines.
+        let mut term = full();
+        let mut open = b"\x1b[?2026h".to_vec();
+        open.extend_from_slice(&numbered(0..1010, "more"));
+        assert_eq!(moved(&mut term, &open), Some(1010));
+        assert!(term.is_sync_held());
+        term.stop_sync();
+        assert!(!term.is_sync_held());
 
         let mut term = full();
         let mut excursion = numbered(0..3, "more");
@@ -1072,6 +1144,45 @@ mod tests {
         let mut term = full();
         feed(&mut term, b"\x1b[?1049h\x1b[8H");
         assert_eq!(moved(&mut term, b"\n\n"), Some(2), "alternate screen");
+    }
+
+    #[test]
+    fn the_tracker_leaves_the_terminal_as_a_plain_parse_does() {
+        use crate::fixtures::{decode_chunk, Fixture, FixtureEvent};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let mut paths = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "ndjson"))
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert!(paths.len() > 20);
+        for path in paths {
+            let fixture = Fixture::load(&path).unwrap();
+            let (cols, rows) = (fixture.header.cols as usize, fixture.header.rows as usize);
+            let mut plain = term(cols, rows, 10_000);
+            let mut tracked = term(cols, rows, 10_000);
+            for event in &fixture.events {
+                match event {
+                    FixtureEvent::Data { data, .. } => {
+                        let bytes = decode_chunk(data).unwrap();
+                        plain.advance(&bytes);
+                        let _ = tracked.advance_tracking_scroll(&bytes);
+                    }
+                    FixtureEvent::Resize { cols, rows, .. } => {
+                        plain.resize(*cols, *rows);
+                        tracked.resize(*cols, *rows);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                tracked.encode_binary_snapshot(),
+                plain.encode_binary_snapshot(),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[test]

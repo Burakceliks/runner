@@ -89,6 +89,7 @@ impl Transport for RecordingHost {
                 seq: 0,
                 activity: None,
                 format: Default::default(),
+                unavailable: false,
                 cols: 80,
                 rows: 24,
                 controller: self.controller.lock().unwrap().clone(),

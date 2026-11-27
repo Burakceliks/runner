@@ -173,6 +173,7 @@ enum ModelCommand {
 
 struct ModelShared {
     stopped: AtomicBool,
+    resync_needed: AtomicBool,
     size: Mutex<(u16, u16)>,
     title: Mutex<String>,
     live_cwd: Mutex<Option<PathBuf>>,
@@ -350,6 +351,7 @@ impl TerminalModel {
 
         let shared = Arc::new(ModelShared {
             stopped: AtomicBool::new(false),
+            resync_needed: AtomicBool::new(false),
             size: Mutex::new((cols, rows)),
             title: Mutex::new(options.initial_title),
             live_cwd: Mutex::new(None),
@@ -473,6 +475,7 @@ impl TerminalModel {
                     },
                     cell_size_px: (0, 0),
                     enable_host_callbacks: true,
+                    enable_title_events: false,
                     enable_render_hold: true,
                 };
                 let init_result = (|| -> Result<ModelActor> {
@@ -501,6 +504,7 @@ impl TerminalModel {
                         visible_scanner: VisibleTextScanner::default(),
                         last_visible_lines: vec![String::new(); usize::from(rows.max(1))],
                         default_cursor_hidden: false,
+                        resync_on_ground: false,
                     })
                 })();
                 let mut actor = match init_result {
@@ -562,6 +566,13 @@ impl TerminalModel {
         self.take_program_statuses().pop()
     }
 
+    /// True once when the VT parser returns to ground after an earlier
+    /// snapshot could not be serialized mid-sequence, signaling callers to emit
+    /// `TerminalFrame::Resync` so waiting mirrors recover automatically.
+    pub fn take_resync_needed(&self) -> bool {
+        self.shared.resync_needed.swap(false, Ordering::AcqRel)
+    }
+
     pub fn clear_program_status(&self) {
         let (tx, rx) = mpsc::channel();
         if self
@@ -616,6 +627,7 @@ impl TerminalModel {
         TerminalSnapshot {
             seq,
             format: SnapshotFormat::GhosttyBinary,
+            unavailable: true,
             cols,
             rows,
             bytes: Vec::new(),
@@ -647,6 +659,7 @@ impl TerminalModel {
         TerminalSnapshot {
             seq,
             format: SnapshotFormat::Vt,
+            unavailable: true,
             cols,
             rows,
             bytes: Vec::new(),
@@ -871,6 +884,7 @@ struct ModelActor {
     visible_scanner: VisibleTextScanner,
     last_visible_lines: Vec<String>,
     default_cursor_hidden: bool,
+    resync_on_ground: bool,
 }
 
 impl ModelActor {
@@ -935,9 +949,7 @@ impl ModelActor {
             .collect()
     }
 
-    fn dispatch_effects(&mut self, seq: u64, now: Instant, bytes: &[u8]) {
-        let was_held = self.render_hold_deadline.is_some();
-        let mut held_now = was_held;
+    fn drain_vt_effects(&mut self, seq: u64, now: Instant, held_now: &mut bool) {
         for effect in self.term.take_effects() {
             match effect {
                 TerminalEffect::WritePty(reply) => {
@@ -995,7 +1007,7 @@ impl ModelActor {
                     }
                 }
                 TerminalEffect::RenderHold(held) => {
-                    held_now = held;
+                    *held_now = held;
                     if held {
                         self.render_hold_deadline = Some(now + SYNC_HOLD_TIMEOUT);
                     } else {
@@ -1006,6 +1018,29 @@ impl ModelActor {
                 TerminalEffect::Bell => {}
             }
         }
+    }
+
+    fn feed_vt_and_dispatch(&mut self, seq: u64, now: Instant, bytes: &[u8]) {
+        let was_held = self.render_hold_deadline.is_some();
+        let mut held_now = was_held;
+        if self.program_status.is_discarding_inflight() {
+            let (consumed, reached) = self
+                .term
+                .vt_write_until_osc_or_ground(bytes)
+                .unwrap_or((bytes.len(), false));
+            self.drain_vt_effects(seq, now, &mut held_now);
+            if reached || self.term.vt_ground() {
+                self.program_status.note_vt_ground();
+            }
+            if consumed < bytes.len() {
+                self.term.vt_write(&bytes[consumed..]);
+                self.drain_vt_effects(seq, now, &mut held_now);
+            }
+        } else {
+            self.term.vt_write(bytes);
+            self.drain_vt_effects(seq, now, &mut held_now);
+        }
+        self.term.clamp_kitty_keyboard_flags();
         if held_now {
             if was_held && bytes.windows(BEGIN_SYNC.len()).any(|w| w == BEGIN_SYNC) {
                 self.render_hold_deadline = Some(now + SYNC_HOLD_TIMEOUT);
@@ -1017,6 +1052,10 @@ impl ModelActor {
         }
         if self.term.vt_ground() {
             self.program_status.note_vt_ground();
+            if self.resync_on_ground {
+                self.resync_on_ground = false;
+                self.shared.resync_needed.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1080,8 +1119,7 @@ impl ModelActor {
                 let was_tui_ready =
                     term_indicates_tui_ready_vt(&self.term, self.render_hold_deadline.is_some());
                 let wrote_printable = self.visible_scanner.feed(&bytes);
-                self.term.vt_write(&bytes);
-                self.dispatch_effects(seq, now, &bytes);
+                self.feed_vt_and_dispatch(seq, now, &bytes);
                 let data = self.active_screen_data();
                 let view = data.view();
                 let after_lines = view.visible_lines();
@@ -1160,16 +1198,30 @@ impl ModelActor {
                 let _ = reply.send(());
             }
             ModelCommand::SnapshotBinary { seq, reply } => {
-                let bytes = crate::snapshot::encode_binary(&self.term);
-                let preceding_char = self.term.previous_char();
+                let (bytes, unavailable) = match crate::snapshot::encode_binary(&self.term) {
+                    Ok(bytes) => (bytes, false),
+                    Err(err) => {
+                        log::warn!(
+                            "terminal {}: binary snapshot unavailable at seq {seq}: {err}",
+                            self.session_id
+                        );
+                        if !self.term.vt_ground() {
+                            self.resync_on_ground = true;
+                        }
+                        (Vec::new(), true)
+                    }
+                };
+                // Ghostty's binary snapshot already encodes `previous_codepoint`
+                // directly in its TERMINAL record; skip a redundant encode.
                 let snapshot = TerminalSnapshot {
                     seq,
                     format: SnapshotFormat::GhosttyBinary,
+                    unavailable,
                     cols: self.term.cols(),
                     rows: self.term.rows(),
                     bytes,
                     unfinished_len: 0,
-                    preceding_char,
+                    preceding_char: None,
                     activity: Some(TerminalSnapshotActivity {
                         output_seq: self.sequence.last_output_seq,
                         tui_ready_seq: self.sequence.tui_ready_seq,
@@ -1185,17 +1237,42 @@ impl ModelActor {
                 history,
                 reply,
             } => {
-                let continuation = self.term.continuation().unwrap_or_default();
-                let bytes =
-                    crate::snapshot::serialize_vt_with_history(&self.term, &continuation, history);
-                let preceding_char = self.term.previous_char();
+                let (bytes, unfinished_len, preceding_char, unavailable) = match self
+                    .term
+                    .continuation()
+                {
+                    Ok(continuation) => {
+                        let bytes = crate::snapshot::serialize_vt_with_history(
+                            &self.term,
+                            &continuation,
+                            history,
+                        );
+                        let preceding_char = self.term.previous_char();
+                        (bytes, continuation.len(), preceding_char, false)
+                    }
+                    Err(err) if !self.term.vt_ground() => {
+                        log::warn!(
+                            "terminal {}: VT snapshot continuation unavailable at seq {seq}: {err}",
+                            self.session_id
+                        );
+                        self.resync_on_ground = true;
+                        (Vec::new(), 0, None, true)
+                    }
+                    Err(_) => {
+                        let bytes =
+                            crate::snapshot::serialize_vt_with_history(&self.term, &[], history);
+                        let preceding_char = self.term.previous_char();
+                        (bytes, 0, preceding_char, false)
+                    }
+                };
                 let snapshot = TerminalSnapshot {
                     seq,
                     format: SnapshotFormat::Vt,
+                    unavailable,
                     cols: self.term.cols(),
                     rows: self.term.rows(),
                     bytes,
-                    unfinished_len: continuation.len(),
+                    unfinished_len,
                     preceding_char,
                     activity: Some(TerminalSnapshotActivity {
                         output_seq: self.sequence.last_output_seq,
@@ -1236,8 +1313,10 @@ impl ModelActor {
                 } else {
                     None
                 };
-                // Abort any dangling partial OSC/CSI/DCS sequence from the previous
-                // generation without disturbing cells or `previous_codepoint`.
+                // Abort any dangling partial OSC/CSI/DCS sequence and drop any
+                // previous generation's stacked titles without disturbing cells
+                // or `previous_codepoint`.
+                self.term.clear_title_stack();
                 if !self.term.vt_ground() {
                     self.term.vt_write(b"\x18");
                     let _ = self.term.take_effects();

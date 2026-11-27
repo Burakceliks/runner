@@ -471,6 +471,7 @@ impl Transport for Fake {
                 seq: 1,
                 activity: None,
                 format: Default::default(),
+                unavailable: false,
                 cols,
                 rows,
                 controller: self.controller.lock().unwrap().clone(),

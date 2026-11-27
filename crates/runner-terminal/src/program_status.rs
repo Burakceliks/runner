@@ -121,6 +121,10 @@ impl RecordStore {
         self.discard_inflight_report = false;
     }
 
+    pub(crate) fn is_discarding_inflight(&self) -> bool {
+        self.discard_inflight_report
+    }
+
     pub(crate) fn apply_raw_report(&mut self, raw: RawProgramStatus) -> Option<Update> {
         if self.discard_inflight_report {
             self.discard_inflight_report = false;
@@ -738,33 +742,54 @@ mod tests {
         }
 
         fn scan(&mut self, bytes: &[u8]) -> Vec<TestEvent> {
-            self.term.vt_write(bytes);
             let mut out = Vec::new();
-            for effect in self.term.take_effects() {
-                match effect {
-                    TerminalEffect::WritePty(reply) if reply.starts_with(b"\x1b]7501;") => {
-                        out.push(TestEvent::Query(reply));
-                    }
-                    TerminalEffect::ProgramStatus(raw) => {
-                        if let Some(update) = self.store.apply_raw_report(raw) {
-                            out.push(TestEvent::Changed(Box::new(update)));
+            let mut drain = |term: &mut Terminal, store: &mut RecordStore| {
+                for effect in term.take_effects() {
+                    match effect {
+                        TerminalEffect::WritePty(reply) if reply.starts_with(b"\x1b]7501;") => {
+                            out.push(TestEvent::Query(reply));
                         }
-                    }
-                    TerminalEffect::SemanticPrompt(ev) => {
-                        if let Some(update) = self.store.apply_semantic_prompt(&ev) {
-                            out.push(TestEvent::Changed(Box::new(update)));
+                        TerminalEffect::ProgramStatus(raw) => {
+                            if let Some(update) = store.apply_raw_report(raw) {
+                                out.push(TestEvent::Changed(Box::new(update)));
+                            }
                         }
-                    }
-                    TerminalEffect::Reset => {
-                        if let Some(update) = self.store.apply_reset() {
-                            out.push(TestEvent::Changed(Box::new(update)));
+                        TerminalEffect::SemanticPrompt(ev) => {
+                            if let Some(update) = store.apply_semantic_prompt(&ev) {
+                                out.push(TestEvent::Changed(Box::new(update)));
+                            }
                         }
+                        TerminalEffect::Reset => {
+                            if let Some(update) = store.apply_reset() {
+                                out.push(TestEvent::Changed(Box::new(update)));
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            if self.term.vt_ground() {
-                self.store.note_vt_ground();
+            };
+            if self.store.is_discarding_inflight() {
+                let (consumed, reached) = self
+                    .term
+                    .vt_write_until_osc_or_ground(bytes)
+                    .unwrap_or((bytes.len(), false));
+                drain(&mut self.term, &mut self.store);
+                if reached || self.term.vt_ground() {
+                    self.store.note_vt_ground();
+                }
+                if consumed < bytes.len() {
+                    self.term.vt_write(&bytes[consumed..]);
+                    drain(&mut self.term, &mut self.store);
+                    if self.term.vt_ground() {
+                        self.store.note_vt_ground();
+                    }
+                }
+            } else {
+                self.term.vt_write(bytes);
+                drain(&mut self.term, &mut self.store);
+                if self.term.vt_ground() {
+                    self.store.note_vt_ground();
+                }
             }
             out
         }

@@ -109,6 +109,7 @@ impl ResizeControl {
 struct QueueState {
     frames: VecDeque<TerminalFrame>,
     closed: bool,
+    sink: Option<Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>>,
 }
 #[derive(Default)]
 pub(super) struct FrameQueue {
@@ -120,6 +121,14 @@ impl FrameQueue {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return false;
+        }
+        if let Some(sink) = state.sink.as_ref() {
+            if !sink(Some(frame)) {
+                state.closed = true;
+                state.sink = None;
+                return false;
+            }
+            return true;
         }
         if state.frames.len() == FRAME_CAPACITY {
             state.frames.clear();
@@ -136,8 +145,15 @@ impl FrameQueue {
         self.state.lock().unwrap().frames.drain(..).collect()
     }
     pub(super) fn close(&self) {
-        self.state.lock().unwrap().closed = true;
+        let sink = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.sink.take()
+        };
         self.ready.notify_one();
+        if let Some(sink) = sink {
+            let _ = sink(None);
+        }
     }
 }
 struct Frames(Arc<FrameQueue>);
@@ -162,6 +178,22 @@ impl TerminalSubscription for Frames {
             }
             state = self.0.ready.wait(state).unwrap();
         }
+    }
+    fn install_sink(&mut self, sink: runner_core::protocol::terminal::FrameSink) -> bool {
+        let sink: Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync> = Arc::from(sink);
+        let mut state = self.0.state.lock().unwrap();
+        while let Some(frame) = state.frames.pop_front() {
+            if !sink(Some(frame)) {
+                state.closed = true;
+                return true;
+            }
+        }
+        if state.closed {
+            let _ = sink(None);
+        } else {
+            state.sink = Some(sink);
+        }
+        true
     }
 }
 

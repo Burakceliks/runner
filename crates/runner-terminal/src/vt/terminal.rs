@@ -4,7 +4,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::mem::size_of;
+use std::mem::{size_of, ManuallyDrop};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr::{self, NonNull};
 use std::slice;
@@ -12,13 +12,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ghostty_vt_sys as sys;
 
-use super::{check, init_sys, take_ghostty_alloc, Result, VtError};
+use super::render::RenderState;
+use super::{check, dec_mode, init_sys, take_ghostty_alloc, Result, VtError};
 use crate::palette::Rgb;
+use crate::screen::ScreenData;
 use crate::terminal::MAX_CLIPBOARD_BYTES;
 use crate::types::CursorShape;
 
 pub(crate) const DEFAULT_CONTINUATION_MAX_BYTES: usize = 64 * 1024;
 pub(crate) const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
+const TITLE_STACK_MAX_DEPTH: usize = 4096;
 
 static NEXT_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -135,6 +138,9 @@ pub(crate) struct TerminalConfig {
     /// `TITLE_CHANGED`, `RESET`). Mirrors disable reply-producing callbacks so
     /// only `TerminalModel` answers queries.
     pub(crate) enable_host_callbacks: bool,
+    /// Install only `TITLE_CHANGED` and `RESET` callbacks (used by
+    /// `TitleParser` without enabling reply-producing host callbacks).
+    pub(crate) enable_title_events: bool,
     /// Install `RENDER_HOLD` callback (needed by both models and mirrors).
     pub(crate) enable_render_hold: bool,
 }
@@ -151,6 +157,7 @@ impl Default for TerminalConfig {
             color_scheme: ColorScheme::Dark,
             cell_size_px: (0, 0),
             enable_host_callbacks: true,
+            enable_title_events: false,
             enable_render_hold: true,
         }
     }
@@ -711,11 +718,22 @@ impl Default for SnapshotDecodeOptions {
     }
 }
 
+#[derive(Clone, Copy)]
+struct HoldCapture {
+    render_state: *mut RenderState,
+    default_cursor_hidden: bool,
+    terminal_id: u64,
+}
+
 struct EffectInbox {
     effects: Vec<TerminalEffect>,
     color_scheme: ColorScheme,
     cell_size_px: (u32, u32),
     max_clipboard_bytes: usize,
+    title_stack: Vec<Option<String>>,
+    emit_title_and_reset: bool,
+    hold_capture: Option<HoldCapture>,
+    pre_hold_screen: Option<ScreenData>,
 }
 
 /// Single-owner `!Send`/`!Sync` terminal state backed by `libghostty-vt`.
@@ -754,13 +772,14 @@ impl Terminal {
         config: &TerminalConfig,
     ) -> Result<Self> {
         init_sys();
+        let (ghostty_bytes, title_stack) = strip_title_stack_footer(bytes);
         let mut decoder: sys::GhosttySnapshotDecoder = ptr::null_mut();
         check(unsafe {
             sys::ghostty_snapshot_decoder_new_buf(
                 ptr::null(),
                 &mut decoder,
-                bytes.as_ptr(),
-                bytes.len(),
+                ghostty_bytes.as_ptr(),
+                ghostty_bytes.len(),
             )
         })?;
         struct DecoderGuard(sys::GhosttySnapshotDecoder);
@@ -802,6 +821,9 @@ impl Terminal {
 
         let mut term = Self::from_raw(raw, config);
         term.configure_after_decode(config)?;
+        if !title_stack.is_empty() {
+            term.set_title_stack(title_stack);
+        }
         Ok(term)
     }
 
@@ -811,6 +833,10 @@ impl Terminal {
             color_scheme: config.color_scheme,
             cell_size_px: config.cell_size_px,
             max_clipboard_bytes: config.clipboard_write_max_bytes,
+            title_stack: Vec::new(),
+            emit_title_and_reset: config.enable_host_callbacks || config.enable_title_events,
+            hold_capture: None,
+            pre_hold_screen: None,
         }))))
         .expect("Box::into_raw returned null");
         Self {
@@ -847,6 +873,29 @@ impl Terminal {
                 sys::GHOSTTY_TERMINAL_OPT_USERDATA,
                 ud,
             ))?;
+            // Always maintain the xterm title stack (`CSI 22/23 t`) and clear
+            // it on RIS (`ESC c`) regardless of whether host callbacks run.
+            let title_push: unsafe extern "C" fn(sys::GhosttyTerminal, *mut c_void, u16) =
+                on_title_push;
+            let title_pop: unsafe extern "C" fn(sys::GhosttyTerminal, *mut c_void, u16) =
+                on_title_pop;
+            let reset: unsafe extern "C" fn(sys::GhosttyTerminal, *mut c_void) = on_reset;
+            check(sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_TITLE_PUSH,
+                title_push as *const c_void,
+            ))?;
+            check(sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_TITLE_POP,
+                title_pop as *const c_void,
+            ))?;
+            check(sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_RESET,
+                reset as *const c_void,
+            ))?;
+
             if config.enable_render_hold {
                 let cb: unsafe extern "C" fn(sys::GhosttyTerminal, *mut c_void, bool) =
                     on_render_hold;
@@ -854,6 +903,15 @@ impl Terminal {
                     self.raw,
                     sys::GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
                     cb as *const c_void,
+                ))?;
+            }
+            if config.enable_host_callbacks || config.enable_title_events {
+                let title: unsafe extern "C" fn(sys::GhosttyTerminal, *mut c_void) =
+                    on_title_changed;
+                check(sys::ghostty_terminal_set(
+                    self.raw,
+                    sys::GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
+                    title as *const c_void,
                 ))?;
             }
             if config.enable_host_callbacks {
@@ -864,8 +922,6 @@ impl Terminal {
                     usize,
                 ) = on_write_pty;
                 let bell: unsafe extern "C" fn(sys::GhosttyTerminal, *mut c_void) = on_bell;
-                let title: unsafe extern "C" fn(sys::GhosttyTerminal, *mut c_void) =
-                    on_title_changed;
                 let pwd: unsafe extern "C" fn(sys::GhosttyTerminal, *mut c_void) = on_pwd_changed;
                 let size_cb: unsafe extern "C" fn(
                     sys::GhosttyTerminal,
@@ -897,7 +953,6 @@ impl Terminal {
                     *mut c_void,
                     *const sys::GhosttyTerminalSemanticPrompt,
                 ) = on_semantic_prompt;
-                let reset: unsafe extern "C" fn(sys::GhosttyTerminal, *mut c_void) = on_reset;
 
                 check(sys::ghostty_terminal_set(
                     self.raw,
@@ -908,11 +963,6 @@ impl Terminal {
                     self.raw,
                     sys::GHOSTTY_TERMINAL_OPT_BELL,
                     bell as *const c_void,
-                ))?;
-                check(sys::ghostty_terminal_set(
-                    self.raw,
-                    sys::GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
-                    title as *const c_void,
                 ))?;
                 check(sys::ghostty_terminal_set(
                     self.raw,
@@ -948,11 +998,6 @@ impl Terminal {
                     self.raw,
                     sys::GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
                     semantic_prompt as *const c_void,
-                ))?;
-                check(sys::ghostty_terminal_set(
-                    self.raw,
-                    sys::GHOSTTY_TERMINAL_OPT_RESET,
-                    reset as *const c_void,
                 ))?;
             }
         }
@@ -1014,6 +1059,97 @@ impl Terminal {
             self.bump_mutation_gen();
             unsafe { sys::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len()) };
         }
+    }
+
+    /// Write `bytes` until the VT stream finishes an OSC sequence or returns to
+    /// ground. Returns `(bytes_consumed, reached_boundary)`.
+    pub(crate) fn vt_write_until_osc_or_ground(&mut self, bytes: &[u8]) -> Result<(usize, bool)> {
+        if bytes.is_empty() {
+            return Ok((0, false));
+        }
+        self.bump_mutation_gen();
+        let mask = sys::GHOSTTY_TERMINAL_BOUNDARY_GROUND | sys::GHOSTTY_TERMINAL_BOUNDARY_OSC_END;
+        let mut stop = sys::GhosttyTerminalWriteStop {
+            size: size_of::<sys::GhosttyTerminalWriteStop>(),
+            ..Default::default()
+        };
+        let rc = unsafe {
+            sys::ghostty_terminal_vt_write_until(
+                self.raw,
+                bytes.as_ptr(),
+                bytes.len(),
+                mask,
+                &mut stop,
+            )
+        };
+        match rc {
+            sys::GHOSTTY_SUCCESS => Ok((stop.consumed, stop.reached != 0)),
+            sys::GHOSTTY_NO_VALUE => Ok((stop.consumed, false)),
+            other => Err(check(other).unwrap_err()),
+        }
+    }
+
+    /// Write `bytes` while capturing a pre-hold viewport snapshot inside
+    /// Ghostty's synchronous `render_hold(true)` callback so any output before
+    /// `CSI ? 2026 h` in the same chunk is preserved cleanly while held.
+    pub(crate) fn vt_write_capturing_hold(
+        &mut self,
+        bytes: &[u8],
+        render_state: &mut RenderState,
+        default_cursor_hidden: bool,
+    ) -> Option<ScreenData> {
+        if bytes.is_empty() {
+            return None;
+        }
+        struct CaptureGuard(*mut EffectInbox);
+        impl Drop for CaptureGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    (*self.0).hold_capture = None;
+                }
+            }
+        }
+        let inbox_ptr = self.inbox.as_ptr();
+        unsafe {
+            let inbox = (*inbox_ptr).get();
+            (*inbox).pre_hold_screen = None;
+            (*inbox).hold_capture = Some(HoldCapture {
+                render_state: ptr::from_mut(render_state),
+                default_cursor_hidden,
+                terminal_id: self.id,
+            });
+            let _guard = CaptureGuard(inbox);
+            self.vt_write(bytes);
+        }
+        unsafe { (*(*inbox_ptr).get()).pre_hold_screen.take() }
+    }
+
+    /// Phase 1 supports Kitty keyboard bit 0 (`DISAMBIGUATE_ESC_CODES`) only;
+    /// clamp any higher bits set on the live top-of-stack when at VT ground.
+    pub(crate) fn clamp_kitty_keyboard_flags(&mut self) {
+        let flags = self.kitty_keyboard_flags();
+        if flags > 1 && self.vt_ground() {
+            let clamped = flags & 1;
+            let seq = if clamped == 1 {
+                b"\x1b[=1;1u".as_slice()
+            } else {
+                b"\x1b[=0;1u".as_slice()
+            };
+            self.bump_mutation_gen();
+            unsafe { sys::ghostty_terminal_vt_write(self.raw, seq.as_ptr(), seq.len()) };
+        }
+    }
+
+    pub(crate) fn title_stack(&self) -> Vec<Option<String>> {
+        unsafe { (*self.inbox.as_ref().get()).title_stack.clone() }
+    }
+
+    pub(crate) fn clear_title_stack(&mut self) {
+        unsafe { (*self.inbox.as_ref().get()).title_stack.clear() };
+    }
+
+    pub(crate) fn set_title_stack(&mut self, stack: Vec<Option<String>>) {
+        unsafe { (*self.inbox.as_ref().get()).title_stack = stack };
     }
 
     pub(crate) fn take_effects(&mut self) -> Vec<TerminalEffect> {
@@ -1465,6 +1601,60 @@ impl Terminal {
         rc == sys::GHOSTTY_SUCCESS && bytes == 0
     }
 
+    pub(crate) fn scrollback_max_lines(&self) -> Option<usize> {
+        let mut lines: usize = 0;
+        let rc = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_LINES,
+                (&raw mut lines).cast(),
+            )
+        };
+        (rc == sys::GHOSTTY_SUCCESS).then_some(lines)
+    }
+
+    /// Fast zero-allocation check whether any cell on the active screen carries
+    /// non-whitespace, non-control visible text.
+    pub(crate) fn active_has_visible_text(&self) -> bool {
+        let cols = self.cols();
+        let rows = self.rows();
+        for y in 0..u32::from(rows) {
+            for x in 0..cols {
+                let mut gref = sys::GhosttyGridRef::default();
+                if unsafe {
+                    sys::ghostty_terminal_grid_ref(
+                        self.raw,
+                        make_point(GridPointTag::Active, x, y),
+                        &mut gref,
+                    )
+                } != sys::GHOSTTY_SUCCESS
+                {
+                    continue;
+                }
+                let mut cell: sys::GhosttyCell = 0;
+                if unsafe { sys::ghostty_grid_ref_cell(&gref, &mut cell) } != sys::GHOSTTY_SUCCESS {
+                    continue;
+                }
+                let mut cp: u32 = 0;
+                unsafe {
+                    sys::ghostty_cell_get(
+                        cell,
+                        sys::GHOSTTY_CELL_DATA_CODEPOINT,
+                        (&raw mut cp).cast(),
+                    );
+                }
+                if cp != 0 {
+                    if let Some(ch) = char::from_u32(cp) {
+                        if !ch.is_whitespace() && !ch.is_control() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn viewport_active(&self) -> bool {
         let mut active = true;
         unsafe {
@@ -1567,14 +1757,118 @@ impl Terminal {
         max_offset.saturating_sub(sb.offset) as usize
     }
 
-    /// Format VT bytes preserving modes, palette, tabs, cursor, styles and
-    /// hyperlinks, trimmed to at most `history` scrollback rows.
+    /// Format VT bytes preserving both primary (with up to `history` scrollback
+    /// rows and soft-wrap markers intact for resize reflow) and alternate
+    /// screens, modes, palette, tabs, cursor, styles, hyperlinks, title stack,
+    /// and Phase 1 bit-0-capped Kitty keyboard flags.
     pub(crate) fn format_vt_with_history(&self, history: usize) -> Result<Vec<u8>> {
+        let mut out = if self.active_screen() == ActiveScreen::Alternate {
+            self.format_dual_screen_vt(history)?
+        } else {
+            self.format_active_screen_vt(history, sys::GHOSTTY_FORMATTER_EXTRAS_ALL)?
+        };
+        append_title_state_vt(&mut out, &self.title_stack(), &self.title());
+        Ok(clamp_vt_kitty_keyboard_flags(out))
+    }
+
+    fn format_dual_screen_vt(&self, history: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        if let Ok(blob) = self.encode_snapshot() {
+            let decode_cfg = TerminalConfig {
+                cols: self.cols(),
+                rows: self.rows(),
+                scrollback_lines: usize::MAX,
+                continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
+                kitty_image_storage_limit: 0,
+                enable_host_callbacks: false,
+                enable_title_events: false,
+                enable_render_hold: false,
+                ..TerminalConfig::default()
+            };
+            if let Ok(mut primary) = Terminal::decode_snapshot(
+                &blob,
+                SnapshotDecodeOptions {
+                    max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
+                    retain_continuation: false,
+                    compress_history: false,
+                    kitty_image_storage_limit: 0,
+                },
+                &decode_cfg,
+            ) {
+                // Mode 1047 switches back to the primary screen without
+                // overwriting primary's saved cursor or grid cells.
+                primary.vt_write(b"\x1b[?1047l");
+                let _ = primary.take_effects();
+                let _ = primary.set_mode(dec_mode(7), true);
+                primary.clamp_kitty_keyboard_flags();
+                let screen_extras = sys::GHOSTTY_FORMATTER_EXTRA_CURSOR
+                    | sys::GHOSTTY_FORMATTER_EXTRA_STYLE
+                    | sys::GHOSTTY_FORMATTER_EXTRA_HYPERLINK
+                    | sys::GHOSTTY_FORMATTER_EXTRA_PROTECTION
+                    | sys::GHOSTTY_FORMATTER_EXTRA_KITTY_KEYBOARD
+                    | sys::GHOSTTY_FORMATTER_EXTRA_CHARSETS;
+                if let Ok(primary_vt) = primary.format_active_screen_vt(history, screen_extras) {
+                    out.extend_from_slice(&primary_vt);
+                }
+            }
+        }
+        let alt_vt = self.format_active_screen_vt(usize::MAX, sys::GHOSTTY_FORMATTER_EXTRAS_ALL)?;
+        out.extend_from_slice(&alt_vt);
+        Ok(out)
+    }
+
+    fn format_active_screen_vt(
+        &self,
+        history: usize,
+        extras: sys::GhosttyFormatterExtras,
+    ) -> Result<Vec<u8>> {
+        // When DECAWM (mode 7) is disabled, formatting unwrapped lines with
+        // `EXTRA_MODES` emits `CSI ? 7 l` before the grid cells, preventing
+        // soft-wrapped rows from wrapping during replay. Format on a clone with
+        // DECAWM enabled and restore `CSI ? 7 l` at the end.
+        if (extras & sys::GHOSTTY_FORMATTER_EXTRA_MODES) != 0 && !self.mode(dec_mode(7)) {
+            if let Ok(blob) = self.encode_snapshot() {
+                let decode_cfg = TerminalConfig {
+                    cols: self.cols(),
+                    rows: self.rows(),
+                    scrollback_lines: usize::MAX,
+                    continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
+                    kitty_image_storage_limit: 0,
+                    enable_host_callbacks: false,
+                    enable_title_events: false,
+                    enable_render_hold: false,
+                    ..TerminalConfig::default()
+                };
+                if let Ok(mut clone) = Terminal::decode_snapshot(
+                    &blob,
+                    SnapshotDecodeOptions {
+                        max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
+                        retain_continuation: false,
+                        compress_history: false,
+                        kitty_image_storage_limit: 0,
+                    },
+                    &decode_cfg,
+                ) {
+                    let _ = clone.set_mode(dec_mode(7), true);
+                    let mut bytes = clone.format_active_screen_vt_inner(history, extras)?;
+                    bytes.extend_from_slice(b"\x1b[?7l");
+                    return Ok(bytes);
+                }
+            }
+        }
+        self.format_active_screen_vt_inner(history, extras)
+    }
+
+    fn format_active_screen_vt_inner(
+        &self,
+        history: usize,
+        extras: sys::GhosttyFormatterExtras,
+    ) -> Result<Vec<u8>> {
         let opts = FormatOptions {
             kind: FormatKind::Vt,
-            unwrap: false,
+            unwrap: true,
             trim: false,
-            extras: sys::GHOSTTY_FORMATTER_EXTRAS_ALL,
+            extras,
         };
         let scrollback = self.scrollback_rows();
         if history >= scrollback {
@@ -1647,11 +1941,16 @@ impl Terminal {
     }
 
     pub(crate) fn encode_snapshot(&self) -> Result<Vec<u8>> {
-        unsafe {
+        let mut bytes = unsafe {
             take_ghostty_alloc(|ptr, len| {
                 sys::ghostty_snapshot_encode_alloc(self.raw, ptr::null(), ptr, len)
             })
+        }?;
+        let stack = self.title_stack();
+        if !stack.is_empty() {
+            append_title_stack_footer(&mut bytes, &stack);
         }
+        Ok(bytes)
     }
 
     pub(crate) fn format(&self, opts: FormatOptions) -> Result<Vec<u8>> {
@@ -2239,6 +2538,143 @@ unsafe extern "C" fn on_bell(_terminal: sys::GhosttyTerminal, userdata: *mut c_v
     }));
 }
 
+const TITLE_STACK_FOOTER_MAGIC: &[u8; 4] = b"RNTS";
+
+fn append_title_stack_footer(out: &mut Vec<u8>, stack: &[Option<String>]) {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(stack.len() as u32).to_le_bytes());
+    for entry in stack {
+        match entry {
+            None => payload.push(0),
+            Some(title) => {
+                payload.push(1);
+                payload.extend_from_slice(&(title.len() as u32).to_le_bytes());
+                payload.extend_from_slice(title.as_bytes());
+            }
+        }
+    }
+    out.extend_from_slice(TITLE_STACK_FOOTER_MAGIC);
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(TITLE_STACK_FOOTER_MAGIC);
+}
+
+fn strip_title_stack_footer(bytes: &[u8]) -> (&[u8], Vec<Option<String>>) {
+    if bytes.len() < 12 || &bytes[bytes.len() - 4..] != TITLE_STACK_FOOTER_MAGIC {
+        return (bytes, Vec::new());
+    }
+    let len_off = bytes.len() - 8;
+    let payload_len = u32::from_le_bytes([
+        bytes[len_off],
+        bytes[len_off + 1],
+        bytes[len_off + 2],
+        bytes[len_off + 3],
+    ]) as usize;
+    let Some(header_off) = len_off.checked_sub(payload_len + 4) else {
+        return (bytes, Vec::new());
+    };
+    if &bytes[header_off..header_off + 4] != TITLE_STACK_FOOTER_MAGIC {
+        return (bytes, Vec::new());
+    }
+    let payload = &bytes[header_off + 4..len_off];
+    if payload.len() < 4 {
+        return (bytes, Vec::new());
+    }
+    let count = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    if count > TITLE_STACK_MAX_DEPTH {
+        return (bytes, Vec::new());
+    }
+    let mut pos = 4usize;
+    let mut stack = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some(&tag) = payload.get(pos) else {
+            return (bytes, Vec::new());
+        };
+        pos += 1;
+        match tag {
+            0 => stack.push(None),
+            1 => {
+                if pos + 4 > payload.len() {
+                    return (bytes, Vec::new());
+                }
+                let slen = u32::from_le_bytes([
+                    payload[pos],
+                    payload[pos + 1],
+                    payload[pos + 2],
+                    payload[pos + 3],
+                ]) as usize;
+                pos += 4;
+                let Some(slice) = payload.get(pos..pos + slen) else {
+                    return (bytes, Vec::new());
+                };
+                pos += slen;
+                let Ok(s) = std::str::from_utf8(slice) else {
+                    return (bytes, Vec::new());
+                };
+                stack.push(Some(s.to_owned()));
+            }
+            _ => return (bytes, Vec::new()),
+        }
+    }
+    if pos != payload.len() {
+        return (bytes, Vec::new());
+    }
+    (&bytes[..header_off], stack)
+}
+
+fn append_title_state_vt(out: &mut Vec<u8>, stack: &[Option<String>], current: &str) {
+    if stack.is_empty() && current.is_empty() {
+        return;
+    }
+    for entry in stack {
+        out.extend_from_slice(b"\x1b]2;");
+        if let Some(title) = entry {
+            out.extend_from_slice(title.as_bytes());
+        }
+        out.extend_from_slice(b"\x1b\\\x1b[22;2t");
+    }
+    out.extend_from_slice(b"\x1b]2;");
+    out.extend_from_slice(current.as_bytes());
+    out.extend_from_slice(b"\x1b\\");
+}
+
+/// Cap any Kitty keyboard `CSI = <flags>;1u` sequence emitted by Ghostty's
+/// `Formatter` to bit 0 (`DISAMBIGUATE_ESC_CODES`) for Phase 1.
+fn clamp_vt_kitty_keyboard_flags(bytes: Vec<u8>) -> Vec<u8> {
+    if !bytes.windows(3).any(|w| w == b"\x1b[=") {
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"\x1b[=") {
+            let mut j = i + 3;
+            let digits_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digits_start && bytes[j..].starts_with(b";1u") {
+                if let Ok(flags) = std::str::from_utf8(&bytes[digits_start..j])
+                    .unwrap_or("")
+                    .parse::<u16>()
+                {
+                    let clamped = flags & 1;
+                    out.extend_from_slice(if clamped == 1 {
+                        b"\x1b[=1;1u"
+                    } else {
+                        b"\x1b[=0;1u"
+                    });
+                    i = j + 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
 unsafe extern "C" fn on_title_changed(terminal: sys::GhosttyTerminal, userdata: *mut c_void) {
     if userdata.is_null() {
         return;
@@ -2247,7 +2683,69 @@ unsafe extern "C" fn on_title_changed(terminal: sys::GhosttyTerminal, userdata: 
         let title = read_terminal_string(terminal, sys::GHOSTTY_TERMINAL_DATA_TITLE)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
-        unsafe { push_effect(userdata, TerminalEffect::TitleChanged(title)) };
+        let cell = unsafe { &*userdata.cast::<UnsafeCell<EffectInbox>>() };
+        let inbox = unsafe { &mut *cell.get() };
+        if inbox.emit_title_and_reset {
+            inbox.effects.push(TerminalEffect::TitleChanged(title));
+        }
+    }));
+}
+
+unsafe extern "C" fn on_title_push(
+    terminal: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    param: u16,
+) {
+    if userdata.is_null() || (param != 0 && param != 2) {
+        return;
+    }
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        let raw_bytes =
+            read_terminal_string(terminal, sys::GHOSTTY_TERMINAL_DATA_TITLE).unwrap_or_default();
+        let current =
+            (!raw_bytes.is_empty()).then(|| String::from_utf8_lossy(&raw_bytes).into_owned());
+        let cell = unsafe { &*userdata.cast::<UnsafeCell<EffectInbox>>() };
+        let inbox = unsafe { &mut *cell.get() };
+        inbox.title_stack.push(current);
+        if inbox.title_stack.len() > TITLE_STACK_MAX_DEPTH {
+            inbox.title_stack.remove(0);
+        }
+    }));
+}
+
+unsafe extern "C" fn on_title_pop(
+    terminal: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    param: u16,
+) {
+    if userdata.is_null() || (param != 0 && param != 2) {
+        return;
+    }
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        let (popped, emit) = {
+            let cell = unsafe { &*userdata.cast::<UnsafeCell<EffectInbox>>() };
+            let inbox = unsafe { &mut *cell.get() };
+            (inbox.title_stack.pop(), inbox.emit_title_and_reset)
+        };
+        let Some(restored) = popped else {
+            return;
+        };
+        let title_str = restored.as_deref().unwrap_or("");
+        let raw = sys::GhosttyString {
+            ptr: title_str.as_ptr(),
+            len: title_str.len(),
+        };
+        // Restore Ghostty's live title with no Rust borrow on `EffectInbox` live.
+        let _ = unsafe {
+            sys::ghostty_terminal_set(
+                terminal,
+                sys::GHOSTTY_TERMINAL_OPT_TITLE,
+                (&raw const raw).cast(),
+            )
+        };
+        if emit {
+            unsafe { push_effect(userdata, TerminalEffect::TitleChanged(title_str.to_owned())) };
+        }
     }));
 }
 
@@ -2325,12 +2823,14 @@ unsafe extern "C" fn on_device_attributes(
         return false;
     }
     let attrs = unsafe { &mut *out };
-    // VT102 with no feature list emits `ESC[?6c`, matching Runner's established DA1 reply.
+    // DA1: VT102 with no feature list -> `ESC[?6c`.
     attrs.primary.conformance_level = sys::GHOSTTY_DA_CONFORMANCE_VT102 as u16;
     attrs.primary.num_features = 0;
-    attrs.secondary.device_type = sys::GHOSTTY_DA_DEVICE_TYPE_VT220 as u16;
-    attrs.secondary.firmware_version = 0;
-    attrs.secondary.rom_cartridge = 0;
+    // DA2: Runner's established secondary identity -> `ESC[>0;2600;1c`.
+    attrs.secondary.device_type = 0;
+    attrs.secondary.firmware_version = 2600;
+    attrs.secondary.rom_cartridge = 1;
+    // DA3: native Ghostty tertiary identity -> `DCS !|00000000 ST`.
     attrs.tertiary.unit_id = 0;
     true
 }
@@ -2481,7 +2981,7 @@ unsafe extern "C" fn on_semantic_prompt(
 }
 
 unsafe extern "C" fn on_render_hold(
-    _terminal: sys::GhosttyTerminal,
+    terminal: sys::GhosttyTerminal,
     userdata: *mut c_void,
     held: bool,
 ) {
@@ -2489,7 +2989,43 @@ unsafe extern "C" fn on_render_hold(
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        unsafe { push_effect(userdata, TerminalEffect::RenderHold(held)) };
+        let capture = {
+            let cell = unsafe { &*userdata.cast::<UnsafeCell<EffectInbox>>() };
+            let inbox = unsafe { &mut *cell.get() };
+            inbox.effects.push(TerminalEffect::RenderHold(held));
+            if held {
+                inbox.hold_capture
+            } else {
+                inbox.pre_hold_screen = None;
+                None
+            }
+        };
+        if let Some(HoldCapture {
+            render_state,
+            default_cursor_hidden,
+            terminal_id,
+        }) = capture
+        {
+            if let Some(inbox_nn) = NonNull::new(userdata.cast::<UnsafeCell<EffectInbox>>()) {
+                // Borrow only C's `terminal` handle through a non-owning view
+                // while capturing the pre-hold frame (`ScreenData::from_render_state`
+                // reads only the C terminal and never touches `EffectInbox`).
+                let view_term = ManuallyDrop::new(Terminal {
+                    id: terminal_id,
+                    mutation_gen: 0,
+                    raw: terminal,
+                    inbox: inbox_nn,
+                    _not_send_sync: PhantomData,
+                });
+                let rs = unsafe { &mut *render_state };
+                let _ = rs.update(&view_term);
+                let captured = ScreenData::from_render_state(&view_term, rs, default_cursor_hidden);
+                let cell = unsafe { &*userdata.cast::<UnsafeCell<EffectInbox>>() };
+                unsafe {
+                    (*cell.get()).pre_hold_screen = Some(captured);
+                }
+            }
+        }
     }));
 }
 
@@ -2498,6 +3034,11 @@ unsafe extern "C" fn on_reset(_terminal: sys::GhosttyTerminal, userdata: *mut c_
         return;
     }
     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        unsafe { push_effect(userdata, TerminalEffect::Reset) };
+        let cell = unsafe { &*userdata.cast::<UnsafeCell<EffectInbox>>() };
+        let inbox = unsafe { &mut *cell.get() };
+        inbox.title_stack.clear();
+        if inbox.emit_title_and_reset {
+            inbox.effects.push(TerminalEffect::Reset);
+        }
     }));
 }

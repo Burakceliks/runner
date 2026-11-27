@@ -178,6 +178,7 @@ struct FrameState {
     frames: VecDeque<TerminalFrame>,
     closed: bool,
     output: Vec<u8>,
+    sink: Option<Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>>,
 }
 #[derive(Default)]
 struct Frames {
@@ -188,6 +189,13 @@ impl Frames {
     fn push(&self, frame: TerminalFrame) {
         let mut state = self.state.lock().unwrap();
         if state.closed {
+            return;
+        }
+        if let Some(sink) = state.sink.as_ref() {
+            if !sink(Some(frame)) {
+                state.closed = true;
+                state.sink = None;
+            }
             return;
         }
         if state.frames.len() == TERMINAL_QUEUE_CAPACITY {
@@ -201,8 +209,15 @@ impl Frames {
         self.ready.notify_all();
     }
     fn close(&self) {
-        self.state.lock().unwrap().closed = true;
+        let sink = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.sink.take()
+        };
         self.ready.notify_all();
+        if let Some(sink) = sink {
+            let _ = sink(None);
+        }
     }
 }
 struct Subscription {
@@ -235,6 +250,22 @@ impl TerminalSubscription for Subscription {
             }
             state = self.queue.ready.wait(state).unwrap();
         }
+    }
+    fn install_sink(&mut self, sink: crate::protocol::terminal::FrameSink) -> bool {
+        let sink: Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync> = Arc::from(sink);
+        let mut state = self.queue.state.lock().unwrap();
+        while let Some(frame) = state.frames.pop_front() {
+            if !sink(Some(frame)) {
+                state.closed = true;
+                return true;
+            }
+        }
+        if state.closed {
+            let _ = sink(None);
+        } else {
+            state.sink = Some(sink);
+        }
+        true
     }
 }
 
@@ -518,7 +549,9 @@ impl SocketTransport {
                     }),
                     _ => return Err(wire::invalid("invalid snapshot activity tag")),
                 };
-                let format = match binary.take(1)?[0] {
+                let format_byte = binary.take(1)?[0];
+                let unavailable = (format_byte & 0x80) != 0;
+                let format = match format_byte & 0x7f {
                     0 => crate::protocol::terminal::SnapshotFormat::Vt,
                     1 => crate::protocol::terminal::SnapshotFormat::GhosttyBinary,
                     _ => return Err(wire::invalid("invalid snapshot format tag")),
@@ -534,6 +567,7 @@ impl SocketTransport {
                         seq,
                         activity,
                         format,
+                        unavailable,
                         cols,
                         rows,
                         bytes: Vec::new(),
@@ -1032,7 +1066,7 @@ mod tests {
 
     #[test]
     fn snapshot_header_round_trips_activity_provenance() {
-        for (activity, format) in [
+        for (activity, format, unavailable) in [
             (
                 Some(crate::protocol::terminal::TerminalSnapshotActivity {
                     output_seq: 52,
@@ -1041,8 +1075,14 @@ mod tests {
                     paint_seq: 50,
                 }),
                 crate::protocol::terminal::SnapshotFormat::GhosttyBinary,
+                false,
             ),
-            (None, crate::protocol::terminal::SnapshotFormat::Vt),
+            (None, crate::protocol::terminal::SnapshotFormat::Vt, false),
+            (
+                None,
+                crate::protocol::terminal::SnapshotFormat::GhosttyBinary,
+                true,
+            ),
         ] {
             let root = tempfile::tempdir().unwrap();
             let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
@@ -1050,9 +1090,14 @@ mod tests {
             let expected = TerminalSnapshot {
                 seq: 55,
                 format,
+                unavailable,
                 cols: 100,
                 rows: 32,
-                bytes: b"hello".to_vec(),
+                bytes: if unavailable {
+                    Vec::new()
+                } else {
+                    b"hello".to_vec()
+                },
                 unfinished_len: 0,
                 preceding_char: Some('o'),
                 activity,
@@ -1098,6 +1143,7 @@ mod tests {
             .unwrap();
             let attachment = socket.attach("session-1").unwrap();
             assert_eq!(attachment.subscriber_id, 9);
+            assert_eq!(attachment.snapshot.unavailable, unavailable);
             assert_eq!(attachment.snapshot.seq, expected.seq);
             assert_eq!(attachment.snapshot.format, expected.format);
             assert_eq!(attachment.snapshot.cols, expected.cols);

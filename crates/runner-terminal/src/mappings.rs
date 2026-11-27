@@ -236,12 +236,17 @@ pub fn encode_key(
     mode: crate::TerminalModeFlags,
 ) -> Option<Vec<u8>> {
     // Phase 1 implements Kitty keyboard disambiguate-only (bit 0).
-    // Keep unmodified arrows on legacy DECCKM encoding so APP_CURSOR still
-    // selects SS3 (`ESC O A..D`) even when DISAMBIGUATE_ESC_CODES is active.
+    // Keep unmodified arrows and F1-F4 on legacy SS3/DECCKM encoding even when
+    // DISAMBIGUATE_ESC_CODES is active.
     let kitty_disambiguate = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
-    let unmodified_arrow =
-        !ctrl && !alt && !shift && matches!(key, "up" | "down" | "left" | "right");
-    let kitty_flags = if unmodified_arrow {
+    let unmodified_legacy_special = !ctrl
+        && !alt
+        && !shift
+        && matches!(
+            key,
+            "up" | "down" | "left" | "right" | "f1" | "f2" | "f3" | "f4"
+        );
+    let kitty_flags = if unmodified_legacy_special {
         0
     } else {
         mode.kitty_keyboard_bits() & 1
@@ -262,9 +267,10 @@ pub fn encode_key(
         }
     }
 
-    // Runner's multiline Shift+Enter convention outside Kitty disambiguate mode.
-    if !kitty_disambiguate && key == "enter" && shift && !ctrl && !alt {
-        return Some(b"\x1b\r".to_vec());
+    // Plain Space and Shift+Space always send ASCII space (0x20), including
+    // under Kitty disambiguate bit 0.
+    if key == "space" && !ctrl && !alt {
+        return Some(b" ".to_vec());
     }
 
     // Strict Kitty decoders (e.g. pi) expect CSI u for modified Enter/Tab/Backspace
@@ -282,9 +288,31 @@ pub fn encode_key(
         }
     }
 
-    // Do not claim Ctrl chords the legacy path declines (e.g. Ctrl+Enter, Ctrl+Tab,
-    // Ctrl+Escape, Ctrl+1), even under Kitty disambiguate mode.
-    if ctrl && !is_functional_key(key) && key != "space" {
+    // Legacy Enter/Tab/Escape without modifyOtherKeys: decline Ctrl chords,
+    // keep Runner's Shift+Enter (`ESC CR`) and Shift+Tab (`CSI Z`), and use
+    // plain ESC prefix for Alt rather than `CSI 27;...~`.
+    if !kitty_disambiguate && matches!(key, "enter" | "tab" | "escape") {
+        if ctrl {
+            return None;
+        }
+        let bytes: &[u8] = match key {
+            "enter" if shift && !alt => b"\x1b\r",
+            "enter" if alt => b"\x1b\r",
+            "enter" => b"\r",
+            "tab" if shift && !alt => b"\x1b[Z",
+            "tab" if alt => b"\x1b\t",
+            "tab" => b"\t",
+            "escape" if alt => b"\x1b\x1b",
+            "escape" => b"\x1b",
+            _ => unreachable!(),
+        };
+        return Some(bytes.to_vec());
+    }
+
+    // Do not claim Ctrl chords the legacy path declines (e.g. Ctrl+Enter,
+    // Ctrl+Tab, Ctrl+Escape, Ctrl+1), except when Alt is also held under Kitty
+    // disambiguate mode (e.g. Ctrl+Alt+1 -> CSI 49;7u).
+    if ctrl && !(kitty_disambiguate && alt) && !is_functional_key(key) && key != "space" {
         let mut chars = key.chars();
         let allowed = match (chars.next(), chars.next()) {
             (Some(c), None) => is_ctrl_encodable_char(c),
@@ -294,19 +322,24 @@ pub fn encode_key(
             return None;
         }
     }
-
-    // Legacy Ctrl+Period has no C0 code; keep plain `.` (with ESC prefix if Alt).
-    if !kitty_disambiguate && ctrl && key == "." {
-        return Some(if alt {
-            b"\x1b.".to_vec()
-        } else {
-            b".".to_vec()
-        });
+    if ctrl && matches!(key, "enter" | "tab" | "backspace" | "escape") {
+        return None;
     }
 
-    // Legacy Ctrl+@ (NUL) has no single physical key across layouts; emit NUL directly.
-    if !kitty_disambiguate && ctrl && key == "@" {
-        return Some(if alt { vec![0x1b, 0x00] } else { vec![0x00] });
+    // Legacy Ctrl C0 punctuation and Space chords (Shift ignored, optional ESC
+    // prefix for Alt).
+    if !kitty_disambiguate && ctrl && !is_functional_key(key) {
+        let ctrl_byte = match key {
+            "space" | "@" => Some(0x00u8),
+            "." => Some(b'.'),
+            "[" => Some(0x1bu8),
+            "\\" => Some(0x1cu8),
+            "]" => Some(0x1du8),
+            _ => None,
+        };
+        if let Some(byte) = ctrl_byte {
+            return Some(if alt { vec![0x1b, byte] } else { vec![byte] });
+        }
     }
 
     // Legacy Option/Alt + non-ASCII or macOS Option-as-plain-key handling when
@@ -350,7 +383,8 @@ pub fn encode_key(
     }
 
     let mut mods: sys::GhosttyMods = 0;
-    if shift {
+    // Legacy Ctrl+Shift+letter sends the same C0 control byte as Ctrl+letter.
+    if shift && (kitty_disambiguate || !ctrl || is_functional_key(key)) {
         mods |= sys::GHOSTTY_MODS_SHIFT as sys::GhosttyMods;
     }
     if ctrl {
@@ -610,10 +644,18 @@ fn encode_mouse(
     }
 }
 
-/// Encode pasted text using `libghostty-vt`'s paste encoder, sanitizing unsafe
-/// control bytes and wrapping in bracketed paste markers when enabled.
+/// Encode pasted text, stripping raw escapes and wrapping in bracketed paste
+/// markers when the terminal has that mode enabled.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    crate::vt::encode_paste(text, bracketed).unwrap_or_default()
+    let sanitized = text.replace('\x1b', "");
+    if bracketed {
+        let mut bytes = b"\x1b[200~".to_vec();
+        bytes.extend_from_slice(sanitized.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        bytes
+    } else {
+        sanitized.into_bytes()
+    }
 }
 
 #[cfg(test)]
@@ -1210,7 +1252,134 @@ mod tests {
     #[test]
     fn paste_encoding_brackets_and_sanitizes() {
         assert_eq!(encode_paste("hello", true), b"\x1b[200~hello\x1b[201~");
-        assert_eq!(encode_paste("a\nb", false), b"a\rb");
-        assert_eq!(encode_paste("a\x1bb", false), b"a b");
+        assert_eq!(encode_paste("a\nb", false), b"a\nb");
+        assert_eq!(encode_paste("a\r\nb", false), b"a\r\nb");
+        assert_eq!(encode_paste("a\x1bb", false), b"ab");
+        assert_eq!(encode_paste("a\x03b\0c\td", false), b"a\x03b\0c\td");
+        assert_eq!(
+            encode_paste("a\x1b[201~b", true),
+            b"\x1b[200~a[201~b\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn legacy_and_kitty_chords_preserve_runner_encoding_contract() {
+        let legacy = TermMode::empty();
+        let kitty = TermMode::DISAMBIGUATE_ESC_CODES;
+
+        assert_eq!(
+            encode_key("space", false, false, false, None, legacy),
+            Some(b" ".to_vec())
+        );
+        assert_eq!(
+            encode_key("space", false, false, true, None, legacy),
+            Some(b" ".to_vec())
+        );
+        assert_eq!(
+            encode_key("space", false, false, false, None, kitty),
+            Some(b" ".to_vec())
+        );
+        assert_eq!(
+            encode_key("space", false, false, true, None, kitty),
+            Some(b" ".to_vec())
+        );
+        assert_eq!(
+            encode_key("space", true, false, false, None, legacy),
+            Some(vec![0x00])
+        );
+        assert_eq!(
+            encode_key("space", true, false, false, None, kitty),
+            Some(b"\x1b[32;5u".to_vec())
+        );
+        assert_eq!(
+            encode_key("space", false, true, false, None, legacy),
+            Some(b"\x1b ".to_vec())
+        );
+        assert_eq!(
+            encode_key("space", false, true, false, None, kitty),
+            Some(b"\x1b[32;3u".to_vec())
+        );
+
+        // Legacy Enter/Tab/Escape without modifyOtherKeys keep classic encodings.
+        assert_eq!(
+            encode_key("enter", false, false, true, None, legacy),
+            Some(b"\x1b\r".to_vec())
+        );
+        assert_eq!(
+            encode_key("enter", false, true, false, None, legacy),
+            Some(b"\x1b\r".to_vec())
+        );
+        assert_eq!(
+            encode_key("tab", false, false, true, None, legacy),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            encode_key("tab", false, true, false, None, legacy),
+            Some(b"\x1b\t".to_vec())
+        );
+        assert_eq!(
+            encode_key("escape", false, true, false, None, legacy),
+            Some(b"\x1b\x1b".to_vec())
+        );
+
+        // Legacy Ctrl+Shift+letter sends C0 control; Kitty disambiguates with mod 6.
+        assert_eq!(
+            encode_key("a", true, false, true, Some("a"), legacy),
+            Some(vec![0x01])
+        );
+        assert_eq!(
+            encode_key("a", true, true, true, Some("a"), legacy),
+            Some(vec![0x1b, 0x01])
+        );
+        assert_eq!(
+            encode_key("a", true, false, true, Some("a"), kitty),
+            Some(b"\x1b[97;6u".to_vec())
+        );
+        assert_eq!(
+            encode_key("a", true, true, false, Some("a"), kitty),
+            Some(b"\x1b[97;7u".to_vec())
+        );
+        assert_eq!(
+            encode_key("a", true, true, true, Some("a"), kitty),
+            Some(b"\x1b[97;8u".to_vec())
+        );
+
+        // Legacy C0 symbol chords (matching Runner's existing Ctrl allowlist).
+        assert_eq!(
+            encode_key("[", true, false, false, Some("["), legacy),
+            Some(vec![0x1b])
+        );
+        assert_eq!(
+            encode_key("\\", true, false, false, Some("\\"), legacy),
+            Some(vec![0x1c])
+        );
+        assert_eq!(
+            encode_key("]", true, false, false, Some("]"), legacy),
+            Some(vec![0x1d])
+        );
+        assert_eq!(
+            encode_key("@", true, false, false, Some("@"), legacy),
+            Some(vec![0x00])
+        );
+        assert_eq!(
+            encode_key(".", true, false, false, Some("."), legacy),
+            Some(vec![b'.'])
+        );
+        assert_eq!(encode_key("^", true, false, false, Some("^"), legacy), None);
+        assert_eq!(encode_key("_", true, false, false, Some("_"), legacy), None);
+
+        // Unmodified F1..F4 keep SS3 under Kitty bit 0.
+        assert_eq!(
+            encode_key("f1", false, false, false, None, legacy),
+            Some(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            encode_key("f1", false, false, false, None, kitty),
+            Some(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            encode_key("f1", true, false, false, None, kitty),
+            Some(b"\x1b[1;5P".to_vec())
+        );
     }
 }

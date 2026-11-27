@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use runner_core::protocol::terminal::{
     SnapshotFormat, TerminalAttachment, TerminalController, TerminalFrame, TerminalMetadata,
-    TerminalPalette, TerminalSnapshot, TerminalSnapshotActivity,
+    TerminalPalette, TerminalSnapshot, TerminalSnapshotActivity, TerminalSubscription,
 };
 use runner_core::protocol::{ClientError, ClientEvent, DaemonClient};
 
@@ -326,6 +326,20 @@ struct SelectionState {
 enum MirrorCommand {
     Restore {
         snapshot: TerminalSnapshot,
+        reply: Sender<Result<()>>,
+    },
+    AttachSubscription {
+        frames: Box<dyn TerminalSubscription>,
+        reply: Sender<Option<Box<dyn TerminalSubscription>>>,
+    },
+    StreamEvent {
+        generation: u64,
+        event: Option<TerminalFrame>,
+    },
+    StopFrames {
+        reply: Sender<()>,
+    },
+    SyncViewport {
         reply: Sender<()>,
     },
     FeedOutput {
@@ -410,10 +424,12 @@ enum MirrorCommand {
         text: String,
         reply: Sender<()>,
     },
+    Shutdown,
 }
 
 struct MirrorShared {
     published: Mutex<Arc<ViewportSnapshot>>,
+    viewport_dirty: AtomicBool,
     size: Mutex<(u16, u16)>,
     scroll_mark: Mutex<find::ScrollMark>,
     activity: Mutex<TerminalOutputActivity>,
@@ -422,6 +438,13 @@ struct MirrorShared {
     viewport_holds: Arc<AtomicUsize>,
     viewers: Arc<AtomicUsize>,
     waker: Arc<dyn Fn() + Send + Sync>,
+    client: DaemonClient,
+    session_id: String,
+    subscriber_id: AtomicU64,
+    metadata: Mutex<TerminalMetadata>,
+    control: Mutex<TerminalControl>,
+    composition_clear_pending: Mutex<bool>,
+    composition_clear_retry: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     actor_thread: Mutex<Option<thread::ThreadId>>,
 }
@@ -432,12 +455,86 @@ impl MirrorShared {
             (self.waker)();
         }
     }
+
+    fn refresh_metadata(&self) {
+        if let Ok(metadata) = self.client.terminal_metadata(&self.session_id) {
+            *self.metadata.lock().unwrap() = metadata;
+        }
+    }
+
+    fn control(&self) -> TerminalControl {
+        self.control.lock().unwrap().clone()
+    }
+
+    fn apply_controller(self: &Arc<Self>, controller: TerminalController) -> bool {
+        let changed = {
+            let mut control = self.control.lock().unwrap();
+            let changed = control.controller != controller;
+            control.apply(controller);
+            changed
+        };
+        let mut pending = self.composition_clear_pending.lock().unwrap();
+        if *pending
+            && self.control().desktop()
+            && self
+                .client
+                .terminal_observe_input(
+                    &self.session_id,
+                    InputEvent::Composing { composing: false },
+                )
+                .is_ok()
+        {
+            *pending = false;
+        }
+        drop(pending);
+        self.retry_composition_clear();
+        changed
+    }
+
+    fn retry_composition_clear(self: &Arc<Self>) {
+        let pending = self.composition_clear_pending.lock().unwrap();
+        if !*pending
+            || !self.control().desktop()
+            || self.composition_clear_retry.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        drop(pending);
+        let weak = Arc::downgrade(self);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_millis(100));
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let mut pending = shared.composition_clear_pending.lock().unwrap();
+            if *pending && shared.control().desktop() {
+                *pending = shared
+                    .client
+                    .terminal_observe_input(
+                        &shared.session_id,
+                        InputEvent::Composing { composing: false },
+                    )
+                    .is_err();
+            }
+            if !*pending || !shared.control().desktop() {
+                shared
+                    .composition_clear_retry
+                    .store(false, Ordering::Release);
+                return;
+            }
+        });
+    }
 }
 
 struct MirrorActor {
     term: vt::Terminal,
     render_state: RenderState,
     shared: Arc<MirrorShared>,
+    self_tx: Sender<MirrorCommand>,
+    active_subscription: Option<Box<dyn TerminalSubscription>>,
+    stream_generation: u64,
+    has_synced_view: bool,
+    awaiting_resync: bool,
     sequence: SequenceState,
     burst: BurstHold,
     coalesce_bursts: bool,
@@ -511,8 +608,11 @@ impl MirrorActor {
                     Err(_) => break,
                 },
             };
-            self.handle(cmd);
+            if !self.handle(cmd) {
+                break;
+            }
         }
+        self.active_subscription = None;
     }
 
     fn sync_shared_metadata(&self) {
@@ -532,8 +632,13 @@ impl MirrorActor {
         *self.shared.size.lock().unwrap() = (self.term.cols(), self.term.rows());
     }
 
-    fn publish_live_viewport(&mut self) {
+    fn publish_live_viewport(&mut self, force: bool) {
         if self.frozen_snapshot.is_some() {
+            self.sync_shared_metadata();
+            return;
+        }
+        if !force && self.shared.viewers.load(Ordering::Acquire) == 0 {
+            self.shared.viewport_dirty.store(true, Ordering::Release);
             self.sync_shared_metadata();
             return;
         }
@@ -544,6 +649,7 @@ impl MirrorActor {
             self.default_cursor_hidden,
         );
         *self.shared.published.lock().unwrap() = Arc::new(ViewportSnapshot(data));
+        self.shared.viewport_dirty.store(false, Ordering::Release);
         self.sync_shared_metadata();
     }
 
@@ -568,18 +674,37 @@ impl MirrorActor {
             term_indicates_tui_ready_vt(&self.term, self.render_hold_deadline.is_some());
         let was_held = self.render_hold_deadline.is_some();
         let wrote_printable = self.visible_scanner.feed(bytes);
+        let has_viewers = self.shared.viewers.load(Ordering::Acquire) > 0;
         let before_lines = if self.sequence.first_paint_seq == 0 || wrote_printable {
             None
-        } else {
+        } else if !self.shared.viewport_dirty.load(Ordering::Acquire) {
             let current = Arc::clone(&*self.shared.published.lock().unwrap());
             Some(current.view().visible_lines())
+        } else {
+            Some(self.active_screen_data().view().visible_lines())
         };
         let display_offset = self.term.display_offset_from_bottom();
-        let track = find::ScrollTrack::begin(&self.term);
 
-        self.term.vt_write(bytes);
+        let mut effects = Vec::new();
+        let mut pre_hold_screen: Option<ScreenData> = None;
+        let render_state = &mut self.render_state;
+        let default_cursor_hidden = self.default_cursor_hidden;
+        let moved = find::ScrollTrack::write_and_track(&mut self.term, bytes, |term, slice| {
+            let captured = term.vt_write_capturing_hold(slice, render_state, default_cursor_hidden);
+            let slice_effects = term.take_effects();
+            if slice_effects
+                .iter()
+                .any(|e| matches!(e, TerminalEffect::RenderHold(false)))
+            {
+                pre_hold_screen = None;
+            }
+            if let Some(screen) = captured {
+                pre_hold_screen = Some(screen);
+            }
+            effects.extend(slice_effects);
+        });
+        self.term.clamp_kitty_keyboard_flags();
 
-        let moved = track.finish(&self.term);
         if let Some(lines) = moved.filter(|lines| *lines > 0) {
             if display_offset == 0 && self.shared.viewport_holds.load(Ordering::Acquire) > 0 {
                 let delta = -(isize::try_from(lines).unwrap_or(isize::MAX));
@@ -589,14 +714,10 @@ impl MirrorActor {
         self.scroll_mark.advance(moved);
 
         let mut held_now = was_held;
-        for effect in self.term.take_effects() {
+        for effect in effects {
             if let TerminalEffect::RenderHold(held) = effect {
                 held_now = held;
                 if held {
-                    if self.frozen_snapshot.is_none() {
-                        let current = Arc::clone(&*self.shared.published.lock().unwrap());
-                        self.frozen_snapshot = Some(current);
-                    }
                     self.render_hold_deadline = Some(now + MIRROR_SYNC_HOLD_TIMEOUT);
                 } else {
                     self.render_hold_deadline = None;
@@ -609,7 +730,22 @@ impl MirrorActor {
             if was_held && bytes.windows(BEGIN_SYNC.len()).any(|w| w == BEGIN_SYNC) {
                 self.render_hold_deadline = Some(now + MIRROR_SYNC_HOLD_TIMEOUT);
             }
-            if self.frozen_snapshot.is_none() {
+            if let Some(captured) = pre_hold_screen {
+                let snap = Arc::new(ViewportSnapshot(captured));
+                *self.shared.published.lock().unwrap() = Arc::clone(&snap);
+                self.shared.viewport_dirty.store(false, Ordering::Release);
+                self.frozen_snapshot = Some(snap);
+            } else if self.frozen_snapshot.is_none() {
+                if self.shared.viewport_dirty.load(Ordering::Acquire) {
+                    let _ = self.render_state.update(&self.term);
+                    let data = ScreenData::from_render_state(
+                        &self.term,
+                        &mut self.render_state,
+                        self.default_cursor_hidden,
+                    );
+                    *self.shared.published.lock().unwrap() = Arc::new(ViewportSnapshot(data));
+                    self.shared.viewport_dirty.store(false, Ordering::Release);
+                }
                 let current = Arc::clone(&*self.shared.published.lock().unwrap());
                 self.frozen_snapshot = Some(current);
             }
@@ -645,6 +781,36 @@ impl MirrorActor {
                 seq,
             );
             self.sync_shared_metadata();
+        } else if !has_viewers && wrote_printable {
+            let has_paint = self.term.active_has_visible_text();
+            let synced = std::mem::take(&mut self.sync_wrote_visible);
+            finish_parsed_chunk_paint(
+                &mut self.sequence,
+                &self.term,
+                has_paint,
+                false,
+                was_tui_ready,
+                true || synced,
+                seq,
+            );
+            self.shared.viewport_dirty.store(true, Ordering::Release);
+            self.sync_shared_metadata();
+        } else if !has_viewers {
+            let data = self.active_screen_data();
+            let view = data.view();
+            let wrote_visible = before_lines.is_none_or(|before| view.visible_lines() != before);
+            let synced = std::mem::take(&mut self.sync_wrote_visible);
+            finish_parsed_chunk_vt(
+                &mut self.sequence,
+                &self.term,
+                &view,
+                false,
+                was_tui_ready,
+                wrote_visible || synced,
+                seq,
+            );
+            self.shared.viewport_dirty.store(true, Ordering::Release);
+            self.sync_shared_metadata();
         } else {
             let _ = self.render_state.update(&self.term);
             let data = ScreenData::from_render_state(
@@ -666,12 +832,13 @@ impl MirrorActor {
                 seq,
             );
             *self.shared.published.lock().unwrap() = Arc::new(ViewportSnapshot(data));
+            self.shared.viewport_dirty.store(false, Ordering::Release);
             self.sync_shared_metadata();
         }
     }
 
     fn feed_output(&mut self, seq: u64, bytes: &[u8]) -> bool {
-        if seq <= self.sequence.last {
+        if self.awaiting_resync || seq <= self.sequence.last {
             return false;
         }
         let now = Instant::now();
@@ -750,7 +917,7 @@ impl MirrorActor {
                 wrote_visible,
                 seq,
             );
-            self.publish_live_viewport();
+            self.publish_live_viewport(false);
             flushed = true;
         } else {
             self.sync_shared_metadata();
@@ -760,24 +927,14 @@ impl MirrorActor {
         }
     }
 
-    fn restore(&mut self, snapshot: &TerminalSnapshot) {
-        let was_tui_ready = self.sequence.last > 0
-            && snapshot.seq >= self.sequence.last
-            && term_indicates_tui_ready_vt(&self.term, self.render_hold_deadline.is_some());
-        let previous_output_seq = if snapshot.seq < self.sequence.last {
-            self.sequence = SequenceState::default();
-            0
-        } else {
-            self.sequence.last_output_seq
-        };
-
-        self.burst = BurstHold::default();
-        self.render_hold_deadline = None;
-        self.held_sync_bytes = 0;
-        self.sync_wrote_visible = false;
-        self.frozen_snapshot = None;
-        self.selection = None;
-        self.visible_scanner.reset();
+    fn restore(&mut self, snapshot: &TerminalSnapshot) -> Result<()> {
+        if snapshot.unavailable {
+            // Host could not serialize mid-sequence; retain any prior good view
+            // without advancing `sequence.last` and wait for `Resync` on ground.
+            self.awaiting_resync = true;
+            self.sync_shared_metadata();
+            return Ok(());
+        }
 
         let cols = snapshot.cols.max(1);
         let rows = snapshot.rows.max(1);
@@ -788,26 +945,28 @@ impl MirrorActor {
         let decode_opts = SnapshotDecodeOptions {
             max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
             retain_continuation: true,
-            compress_history: false,
+            compress_history: true,
             kitty_image_storage_limit: 0,
         };
         let mut restored_term = match snapshot.format {
-            SnapshotFormat::GhosttyBinary if !snapshot.bytes.is_empty() => {
-                vt::Terminal::decode_snapshot(&snapshot.bytes, decode_opts, &config).unwrap_or_else(
-                    |_| {
-                        new_mirror_terminal(
-                            cols,
-                            rows,
-                            self.scrollback,
-                            self.palette.theme,
-                            self.cursor_shape,
-                            self.cursor_blinking,
-                        )
-                        .expect("fallback mirror terminal")
-                    },
-                )
+            SnapshotFormat::GhosttyBinary => {
+                if snapshot.bytes.is_empty() {
+                    if self.has_synced_view {
+                        self.awaiting_resync = true;
+                    }
+                    anyhow::bail!("empty ghostty binary snapshot");
+                }
+                match vt::Terminal::decode_snapshot(&snapshot.bytes, decode_opts, &config) {
+                    Ok(term) => term,
+                    Err(err) => {
+                        if self.has_synced_view {
+                            self.awaiting_resync = true;
+                        }
+                        anyhow::bail!("decode ghostty binary snapshot: {err}");
+                    }
+                }
             }
-            _ => {
+            SnapshotFormat::Vt => {
                 let mut term = new_mirror_terminal(
                     cols,
                     rows,
@@ -815,8 +974,7 @@ impl MirrorActor {
                     self.palette.theme,
                     self.cursor_shape,
                     self.cursor_blinking,
-                )
-                .expect("mirror terminal");
+                )?;
                 term.vt_write(&snapshot.bytes[..split]);
                 let _ = term.take_effects();
                 if let Some(ch) = snapshot.preceding_char {
@@ -842,13 +1000,51 @@ impl MirrorActor {
         let _ = restored_term.set_theme_defaults(self.palette.theme);
         let _ = restored_term.set_default_cursor_style(self.cursor_shape, self.cursor_blinking);
         let _ = restored_term.set_kitty_image_storage_limit(0);
+        restored_term.clamp_kitty_keyboard_flags();
         let _ = restored_term.take_effects();
+
+        let held = restored_term.mode(vt::dec_mode(2026));
+        let had_synced_view = self.has_synced_view;
+        if held && had_synced_view && self.shared.viewport_dirty.load(Ordering::Acquire) {
+            // Preserve the last committed pre-hold frame from the previous
+            // synced terminal before swapping to the mid-hold snapshot.
+            let _ = self.render_state.update(&self.term);
+            let data = ScreenData::from_render_state(
+                &self.term,
+                &mut self.render_state,
+                self.default_cursor_hidden,
+            );
+            *self.shared.published.lock().unwrap() = Arc::new(ViewportSnapshot(data));
+            self.shared.viewport_dirty.store(false, Ordering::Release);
+        }
+
+        let was_tui_ready = self.sequence.last > 0
+            && snapshot.seq >= self.sequence.last
+            && term_indicates_tui_ready_vt(&self.term, self.render_hold_deadline.is_some());
+        let previous_output_seq = if snapshot.seq < self.sequence.last {
+            self.sequence = SequenceState::default();
+            0
+        } else {
+            self.sequence.last_output_seq
+        };
+
+        self.burst = BurstHold::default();
+        self.render_hold_deadline = None;
+        self.held_sync_bytes = 0;
+        self.sync_wrote_visible = false;
+        self.frozen_snapshot = None;
+        self.selection = None;
+        self.visible_scanner.reset();
+
         self.term = restored_term;
         self.render_state = RenderState::new().expect("mirror render state");
+        self.has_synced_view = true;
+        self.awaiting_resync = false;
 
-        let held = self.term.mode(vt::dec_mode(2026));
         if held {
             self.render_hold_deadline = Some(Instant::now() + MIRROR_SYNC_HOLD_TIMEOUT);
+            let frozen = Arc::clone(&*self.shared.published.lock().unwrap());
+            self.frozen_snapshot = Some(frozen);
         }
 
         self.sequence.last = snapshot.seq;
@@ -912,7 +1108,82 @@ impl MirrorActor {
             }
         }
         self.scroll_mark.rebuild();
-        self.publish_live_viewport();
+        self.publish_live_viewport(!had_synced_view);
+        Ok(())
+    }
+
+    fn install_subscription(
+        &mut self,
+        mut frames: Box<dyn TerminalSubscription>,
+    ) -> Option<Box<dyn TerminalSubscription>> {
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        let generation = self.stream_generation;
+        let tx = self.self_tx.clone();
+        if frames.install_sink(Box::new(move |event| {
+            tx.send(MirrorCommand::StreamEvent { generation, event })
+                .is_ok()
+        })) {
+            self.active_subscription = Some(frames);
+            None
+        } else {
+            self.active_subscription = None;
+            Some(frames)
+        }
+    }
+
+    fn handle_stream_event(&mut self, generation: u64, event: Option<TerminalFrame>) {
+        if generation != self.stream_generation {
+            return;
+        }
+        let Some(frame) = event else {
+            self.active_subscription = None;
+            return;
+        };
+        match frame {
+            TerminalFrame::Output { seq, bytes } => {
+                if !self.feed_output(seq, &bytes) {
+                    return;
+                }
+            }
+            TerminalFrame::Resized {
+                seq,
+                cols,
+                rows,
+                controller,
+            } => {
+                if seq > self.sequence.last {
+                    self.sequence.last = seq;
+                    let now = Instant::now();
+                    self.release_burst(now);
+                    self.resize_local(cols, rows);
+                    if self.shared.apply_controller(controller) {
+                        (self.shared.waker)();
+                    }
+                }
+            }
+            TerminalFrame::Resync => match self.shared.client.attach(&self.shared.session_id) {
+                Ok(attachment) => {
+                    if let Err(err) = self.restore(&attachment.snapshot) {
+                        log::warn!(
+                            "terminal {}: resync restore failed, retaining prior view: {err}",
+                            self.shared.session_id
+                        );
+                    }
+                    self.shared
+                        .apply_controller(attachment.snapshot.controller.clone());
+                    self.shared
+                        .subscriber_id
+                        .store(attachment.subscriber_id, Ordering::Relaxed);
+                    let _ = self.install_subscription(attachment.frames);
+                }
+                Err(_) => {
+                    self.active_subscription = None;
+                    return;
+                }
+            },
+        }
+        self.shared.refresh_metadata();
+        self.shared.wake_viewers();
     }
 
     fn resize_local(&mut self, cols: u16, rows: u16) {
@@ -934,7 +1205,7 @@ impl MirrorActor {
             let _ = self.term.clear_selection();
             self.selection = None;
         }
-        self.publish_live_viewport();
+        self.publish_live_viewport(false);
     }
 
     fn clamp_grid_point(&self, point: GridPoint) -> GridPoint {
@@ -1185,10 +1456,27 @@ impl MirrorActor {
         }
     }
 
-    fn handle(&mut self, cmd: MirrorCommand) {
+    fn handle(&mut self, cmd: MirrorCommand) -> bool {
         match cmd {
+            MirrorCommand::Shutdown => return false,
             MirrorCommand::Restore { snapshot, reply } => {
-                self.restore(&snapshot);
+                let res = self.restore(&snapshot);
+                let _ = reply.send(res);
+            }
+            MirrorCommand::AttachSubscription { frames, reply } => {
+                let fallback = self.install_subscription(frames);
+                let _ = reply.send(fallback);
+            }
+            MirrorCommand::StreamEvent { generation, event } => {
+                self.handle_stream_event(generation, event);
+            }
+            MirrorCommand::StopFrames { reply } => {
+                self.stream_generation = self.stream_generation.wrapping_add(1);
+                self.active_subscription = None;
+                let _ = reply.send(());
+            }
+            MirrorCommand::SyncViewport { reply } => {
+                self.publish_live_viewport(true);
                 let _ = reply.send(());
             }
             MirrorCommand::FeedOutput { seq, bytes, reply } => {
@@ -1219,7 +1507,7 @@ impl MirrorActor {
             MirrorCommand::SetPalette { palette, reply } => {
                 self.palette = PaletteState::new(palette);
                 let _ = self.term.set_theme_defaults(palette);
-                self.publish_live_viewport();
+                self.publish_live_viewport(false);
                 let _ = reply.send(());
             }
             MirrorCommand::Configure {
@@ -1234,7 +1522,7 @@ impl MirrorActor {
                 self.default_cursor_hidden = cursor_shape == CursorShape::Hidden;
                 let _ = self.term.set_scrollback_lines(scrollback);
                 let _ = self.term.set_default_cursor_style(cursor_shape, blinking);
-                self.publish_live_viewport();
+                self.publish_live_viewport(false);
                 let _ = reply.send(());
             }
             MirrorCommand::WithScreen { reply } => {
@@ -1251,12 +1539,12 @@ impl MirrorActor {
                 let _ = self
                     .term
                     .scroll_viewport(ScrollViewport::Delta(-(delta_lines as isize)));
-                self.publish_live_viewport();
+                self.publish_live_viewport(false);
                 let _ = reply.send(());
             }
             MirrorCommand::ScrollToBottom { reply } => {
                 let _ = self.term.scroll_viewport(ScrollViewport::Bottom);
-                self.publish_live_viewport();
+                self.publish_live_viewport(false);
                 let _ = reply.send(());
             }
             MirrorCommand::ScrollToDisplayOffset {
@@ -1267,7 +1555,7 @@ impl MirrorActor {
                 let target = display_offset.min(history);
                 let row = history.saturating_sub(target);
                 let _ = self.term.scroll_viewport(ScrollViewport::Row(row));
-                self.publish_live_viewport();
+                self.publish_live_viewport(false);
                 let _ = reply.send(());
             }
             MirrorCommand::StartSelection {
@@ -1311,23 +1599,23 @@ impl MirrorActor {
                         let _ = self.term.clear_selection();
                     }
                 }
-                self.publish_live_viewport();
+                self.publish_live_viewport(false);
                 let _ = reply.send(());
             }
             MirrorCommand::UpdateSelection { point, side, reply } => {
                 let Some(state) = self.selection else {
                     let _ = reply.send(false);
-                    return;
+                    return true;
                 };
                 self.apply_selection_range(state, point, side);
-                self.publish_live_viewport();
+                self.publish_live_viewport(false);
                 let _ = reply.send(true);
             }
             MirrorCommand::ClearSelection { reply } => {
                 let had = self.selection.take().is_some() || self.term.selection().is_some();
                 let _ = self.term.clear_selection();
                 if had {
-                    self.publish_live_viewport();
+                    self.publish_live_viewport(false);
                 }
                 let _ = reply.send(had);
             }
@@ -1403,16 +1691,17 @@ impl MirrorActor {
             #[cfg(any(test, feature = "test-support"))]
             MirrorCommand::TestSetWrapline { point, wrap, reply } => {
                 self.test_set_wrapline_impl(point, wrap);
-                self.publish_live_viewport();
+                self.publish_live_viewport(false);
                 let _ = reply.send(());
             }
             #[cfg(any(test, feature = "test-support"))]
             MirrorCommand::TestSetRowText { line, text, reply } => {
                 self.test_set_row_text_impl(line, &text);
-                self.publish_live_viewport();
+                self.publish_live_viewport(false);
                 let _ = reply.send(());
             }
         }
+        true
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1492,21 +1781,32 @@ impl MirrorActor {
 pub struct TerminalMirror {
     cmd_tx: Sender<MirrorCommand>,
     shared: Arc<MirrorShared>,
-    client: DaemonClient,
-    session_id: String,
-    subscriber_id: AtomicU64,
-    metadata: Mutex<TerminalMetadata>,
-    control: Mutex<TerminalControl>,
-    composition_clear_pending: Mutex<bool>,
-    composition_clear_retry: AtomicBool,
     palette: Mutex<PaletteState>,
-    waker: Arc<dyn Fn() + Send + Sync>,
-    viewers: Arc<AtomicUsize>,
+    actor_thread: Mutex<Option<thread::JoinHandle<()>>>,
     frame_worker: Mutex<Option<FrameWorker>>,
     link_cwd: std::sync::OnceLock<Option<PathBuf>>,
     /// Keys, typed text and pastes sent, so a blinking cursor shows again
     /// before the echo arrives.
     typed: AtomicU64,
+}
+
+impl Drop for TerminalMirror {
+    fn drop(&mut self) {
+        if let Some(worker) = self.frame_worker.lock().unwrap().take() {
+            worker
+                .state
+                .lock()
+                .unwrap()
+                .stopped
+                .store(true, Ordering::Release);
+        }
+        let _ = self.cmd_tx.send(MirrorCommand::Shutdown);
+        if let Some(actor) = self.actor_thread.lock().unwrap().take() {
+            if actor.thread().id() != thread::current().id() {
+                let _ = actor.join();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1582,71 +1882,89 @@ impl TerminalMirror {
         self: &Arc<Self>,
         attachment: runner_core::protocol::terminal::TerminalAttachment,
     ) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let fallback = if self
+            .cmd_tx
+            .send(MirrorCommand::AttachSubscription {
+                frames: attachment.frames,
+                reply: tx,
+            })
+            .is_ok()
+        {
+            rx.recv().ok().flatten()
+        } else {
+            None
+        };
+        let Some(mut frames) = fallback else {
+            return Ok(());
+        };
         let weak = Arc::downgrade(self);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(Mutex::new(FrameWorkerState {
             stopped: stopping.clone(),
-            cancel: attachment.frames.cancellation(),
+            cancel: frames.cancellation(),
         }));
         let stopped = stop.clone();
         let worker = thread::Builder::new()
-            .name(format!("native-term-frames-{}", self.session_id))
-            .spawn(move || {
-                let mut frames = attachment.frames;
-                loop {
-                    let frame = match frames.recv() {
-                        Ok(frame) => frame,
-                        Err(_) => return,
-                    };
-                    if stopping.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let Some(mirror) = weak.upgrade() else {
-                        return;
-                    };
-                    match frame {
-                        TerminalFrame::Output { seq, bytes } => {
-                            if !mirror.feed_output(seq, &bytes) {
-                                continue;
-                            }
-                        }
-                        TerminalFrame::Resized {
-                            seq,
-                            cols,
-                            rows,
-                            controller,
-                        } => {
-                            let (tx, rx) = mpsc::channel();
-                            let applied = mirror
-                                .cmd_tx
-                                .send(MirrorCommand::ResizedFrame {
-                                    seq,
-                                    cols,
-                                    rows,
-                                    reply: tx,
-                                })
-                                .is_ok()
-                                && rx.recv().unwrap_or(false);
-                            if applied && mirror.apply_controller(controller) {
-                                (mirror.waker)();
-                            }
-                        }
-                        TerminalFrame::Resync => match mirror.client.attach(&mirror.session_id) {
-                            Ok(attachment) => {
-                                let mut state = stopped.lock().unwrap();
-                                if state.stopped.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                mirror.restore(&attachment);
-                                state.cancel = attachment.frames.cancellation();
-                                frames = attachment.frames;
-                            }
-                            Err(_) => return,
-                        },
-                    }
-                    mirror.refresh_metadata();
-                    mirror.wake_viewers();
+            .name(format!("native-term-frames-{}", self.shared.session_id))
+            .spawn(move || loop {
+                let frame = match frames.recv() {
+                    Ok(frame) => frame,
+                    Err(_) => return,
+                };
+                if stopping.load(Ordering::Acquire) {
+                    return;
                 }
+                let Some(mirror) = weak.upgrade() else {
+                    return;
+                };
+                match frame {
+                    TerminalFrame::Output { seq, bytes } => {
+                        if !mirror.feed_output(seq, &bytes) {
+                            continue;
+                        }
+                    }
+                    TerminalFrame::Resized {
+                        seq,
+                        cols,
+                        rows,
+                        controller,
+                    } => {
+                        let (tx, rx) = mpsc::channel();
+                        let applied = mirror
+                            .cmd_tx
+                            .send(MirrorCommand::ResizedFrame {
+                                seq,
+                                cols,
+                                rows,
+                                reply: tx,
+                            })
+                            .is_ok()
+                            && rx.recv().unwrap_or(false);
+                        if applied && mirror.shared.apply_controller(controller) {
+                            (mirror.shared.waker)();
+                        }
+                    }
+                    TerminalFrame::Resync => match mirror.shared.client.attach(&mirror.shared.session_id) {
+                        Ok(attachment) => {
+                            let mut state = stopped.lock().unwrap();
+                            if state.stopped.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Err(err) = mirror.restore(&attachment) {
+                                log::warn!(
+                                    "terminal {}: resync restore failed, retaining prior view: {err}",
+                                    mirror.shared.session_id
+                                );
+                            }
+                            state.cancel = attachment.frames.cancellation();
+                            frames = attachment.frames;
+                        }
+                        Err(_) => return,
+                    },
+                }
+                mirror.refresh_metadata();
+                mirror.wake_viewers();
             })
             .context("spawn terminal mirror frames")?;
         *self.frame_worker.lock().unwrap() = Some(FrameWorker {
@@ -1657,6 +1975,14 @@ impl TerminalMirror {
     }
 
     pub fn reattach(self: &Arc<Self>) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(MirrorCommand::StopFrames { reply: tx })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
         if let Some(worker) = self.frame_worker.lock().unwrap().take() {
             {
                 let state = worker.state.lock().unwrap();
@@ -1665,8 +1991,8 @@ impl TerminalMirror {
             }
             let _ = worker.thread.join();
         }
-        let attachment = self.client.attach(&self.session_id)?;
-        self.restore(&attachment);
+        let attachment = self.shared.client.attach(&self.shared.session_id)?;
+        self.restore(&attachment)?;
         self.start_frames(attachment)?;
         self.refresh_metadata();
         self.wake_viewers();
@@ -1706,22 +2032,31 @@ impl TerminalMirror {
                 usize::from(cols),
                 usize::from(rows),
             )))),
+            viewport_dirty: AtomicBool::new(false),
             size: Mutex::new((cols, rows)),
             scroll_mark: Mutex::default(),
             activity: Mutex::default(),
             sync_snapshot: Mutex::new((None, 0, false)),
             selection_kind: Mutex::new(None),
             viewport_holds: Arc::default(),
-            viewers: Arc::clone(&viewers),
-            waker: Arc::clone(&waker),
+            viewers,
+            waker,
+            client,
+            session_id: session_id.clone(),
+            subscriber_id: AtomicU64::new(attachment.subscriber_id),
+            metadata: Mutex::default(),
+            control: Mutex::default(),
+            composition_clear_pending: Mutex::new(false),
+            composition_clear_retry: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             actor_thread: Mutex::new(None),
         });
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let actor_tx = cmd_tx.clone();
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
         let actor_shared = Arc::clone(&shared);
-        thread::Builder::new()
+        let actor_handle = thread::Builder::new()
             .name(format!("native-term-actor-{session_id}"))
             .spawn(move || {
                 let init = (|| -> Result<MirrorActor> {
@@ -1738,6 +2073,11 @@ impl TerminalMirror {
                         term,
                         render_state,
                         shared: actor_shared,
+                        self_tx: actor_tx,
+                        active_subscription: None,
+                        stream_generation: 0,
+                        has_synced_view: false,
+                        awaiting_resync: false,
                         sequence: SequenceState::default(),
                         burst: BurstHold::default(),
                         coalesce_bursts,
@@ -1776,62 +2116,67 @@ impl TerminalMirror {
         let mirror = Arc::new(Self {
             cmd_tx,
             shared,
-            client,
-            session_id,
-            subscriber_id: AtomicU64::new(attachment.subscriber_id),
-            metadata: Mutex::default(),
-            control: Mutex::default(),
-            composition_clear_pending: Mutex::new(false),
-            composition_clear_retry: AtomicBool::new(false),
             palette: Mutex::new(PaletteState::new(palette::RUNNER)),
-            waker,
-            viewers,
+            actor_thread: Mutex::new(Some(actor_handle)),
             frame_worker: Mutex::default(),
             link_cwd: std::sync::OnceLock::new(),
             typed: AtomicU64::new(0),
         });
-        mirror.restore(&attachment);
+        mirror.restore(&attachment)?;
         mirror.refresh_metadata();
         mirror.start_frames(attachment)?;
         Ok(mirror)
     }
 
-    fn restore(self: &Arc<Self>, attachment: &TerminalAttachment) {
+    fn restore(self: &Arc<Self>, attachment: &TerminalAttachment) -> Result<()> {
         let (tx, rx) = mpsc::channel();
-        if self
-            .cmd_tx
+        self.cmd_tx
             .send(MirrorCommand::Restore {
                 snapshot: attachment.snapshot.clone(),
                 reply: tx,
             })
+            .map_err(|_| anyhow::anyhow!("terminal mirror actor stopped"))?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("terminal mirror actor exited during restore"))??;
+        self.shared
+            .apply_controller(attachment.snapshot.controller.clone());
+        self.shared
+            .subscriber_id
+            .store(attachment.subscriber_id, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn sync_viewport(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(MirrorCommand::SyncViewport { reply: tx })
             .is_ok()
         {
             let _ = rx.recv();
         }
-        self.apply_controller(attachment.snapshot.controller.clone());
-        self.subscriber_id
-            .store(attachment.subscriber_id, Ordering::Relaxed);
     }
 
     pub fn refresh_metadata(&self) {
-        if let Ok(metadata) = self.client.terminal_metadata(&self.session_id) {
-            *self.metadata.lock().unwrap() = metadata;
-        }
+        self.shared.refresh_metadata();
     }
 
     pub fn session_id(&self) -> &str {
-        &self.session_id
+        &self.shared.session_id
     }
 
     pub fn view(&self) -> TerminalView {
-        self.viewers.fetch_add(1, Ordering::AcqRel);
+        let prev = self.shared.viewers.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 && self.shared.viewport_dirty.load(Ordering::Acquire) {
+            self.sync_viewport();
+        }
         TerminalView {
-            viewers: Arc::clone(&self.viewers),
+            viewers: Arc::clone(&self.shared.viewers),
         }
     }
 
     pub fn title(&self) -> String {
-        self.metadata.lock().unwrap().title.clone()
+        self.shared.metadata.lock().unwrap().title.clone()
     }
 
     pub fn set_palette(&self, palette: palette::TerminalPalette) {
@@ -1844,7 +2189,7 @@ impl TerminalMirror {
         {
             let _ = rx.recv();
         }
-        (self.waker)();
+        (self.shared.waker)();
     }
 
     pub fn palette(&self) -> palette::TerminalPalette {
@@ -1875,13 +2220,17 @@ impl TerminalMirror {
             CursorShape::Hidden => "hidden",
         };
         let _ = self
+            .shared
             .client
-            .terminal_configure(&self.session_id, scrollback, shape);
-        (self.waker)();
+            .terminal_configure(&self.shared.session_id, scrollback, shape);
+        (self.shared.waker)();
     }
 
     /// Latest published immutable viewport snapshot for lock-free GPUI painting.
     pub fn viewport_snapshot(&self) -> Arc<ViewportSnapshot> {
+        if self.shared.viewport_dirty.load(Ordering::Acquire) {
+            self.sync_viewport();
+        }
         Arc::clone(&*self.shared.published.lock().unwrap())
     }
 
@@ -1970,7 +2319,7 @@ impl TerminalMirror {
             return Ok(());
         }
         self.clear_selection();
-        self.client.input(&self.session_id, bytes)
+        self.shared.client.input(&self.shared.session_id, bytes)
     }
 
     pub fn send_key_bytes(
@@ -2014,11 +2363,15 @@ impl TerminalMirror {
     }
 
     pub fn set_composing(self: &Arc<Self>, composing: bool) {
-        let mut pending = self.composition_clear_pending.lock().unwrap();
+        let mut pending = self.shared.composition_clear_pending.lock().unwrap();
         if self.control().desktop() {
             let sent = self
+                .shared
                 .client
-                .terminal_observe_input(&self.session_id, InputEvent::Composing { composing })
+                .terminal_observe_input(
+                    &self.shared.session_id,
+                    InputEvent::Composing { composing },
+                )
                 .is_ok();
             *pending = !composing && !sent;
         } else if !composing {
@@ -2026,41 +2379,7 @@ impl TerminalMirror {
             *pending = true;
         }
         drop(pending);
-        self.retry_composition_clear();
-    }
-
-    fn retry_composition_clear(self: &Arc<Self>) {
-        let pending = self.composition_clear_pending.lock().unwrap();
-        if !*pending
-            || !self.control().desktop()
-            || self.composition_clear_retry.swap(true, Ordering::AcqRel)
-        {
-            return;
-        }
-        drop(pending);
-        let weak = Arc::downgrade(self);
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_millis(100));
-            let Some(mirror) = weak.upgrade() else {
-                return;
-            };
-            let mut pending = mirror.composition_clear_pending.lock().unwrap();
-            if *pending && mirror.control().desktop() {
-                *pending = mirror
-                    .client
-                    .terminal_observe_input(
-                        &mirror.session_id,
-                        InputEvent::Composing { composing: false },
-                    )
-                    .is_err();
-            }
-            if !*pending || !mirror.control().desktop() {
-                mirror
-                    .composition_clear_retry
-                    .store(false, Ordering::Release);
-                return;
-            }
-        });
+        self.shared.retry_composition_clear();
     }
 
     pub fn paste(&self, text: &str) -> std::result::Result<(), ClientError> {
@@ -2075,7 +2394,7 @@ impl TerminalMirror {
         self.write_user_bytes(bytes)?;
         if self.control().desktop() {
             self.typed.fetch_add(1, Ordering::Relaxed);
-            (self.waker)();
+            (self.shared.waker)();
         }
         Ok(())
     }
@@ -2090,13 +2409,15 @@ impl TerminalMirror {
             return;
         }
         let _ = self
+            .shared
             .client
-            .terminal_observe_input(&self.session_id, input.clone());
+            .terminal_observe_input(&self.shared.session_id, input.clone());
     }
 
     pub fn input_reset_guard(&self) -> u64 {
-        self.client
-            .terminal_input_reset_guard(&self.session_id)
+        self.shared
+            .client
+            .terminal_input_reset_guard(&self.shared.session_id)
             .unwrap_or_default()
     }
 
@@ -2105,41 +2426,19 @@ impl TerminalMirror {
             return;
         }
         let _ = self
+            .shared
             .client
-            .terminal_reset_input_state(&self.session_id, guard);
-    }
-
-    fn apply_controller(self: &Arc<Self>, controller: TerminalController) -> bool {
-        let changed = {
-            let mut control = self.control.lock().unwrap();
-            let changed = control.controller != controller;
-            control.apply(controller);
-            changed
-        };
-        let mut pending = self.composition_clear_pending.lock().unwrap();
-        if *pending
-            && self.control().desktop()
-            && self
-                .client
-                .terminal_observe_input(
-                    &self.session_id,
-                    InputEvent::Composing { composing: false },
-                )
-                .is_ok()
-        {
-            *pending = false;
-        }
-        drop(pending);
-        self.retry_composition_clear();
-        changed
+            .terminal_reset_input_state(&self.shared.session_id, guard);
     }
 
     pub fn control(&self) -> TerminalControl {
-        self.control.lock().unwrap().clone()
+        self.shared.control()
     }
 
     pub fn take_back(&self, cols: u16, rows: u16) -> std::result::Result<(), ClientError> {
-        self.client.terminal_take_back(&self.session_id, cols, rows)
+        self.shared
+            .client
+            .terminal_take_back(&self.shared.session_id, cols, rows)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
@@ -2150,9 +2449,9 @@ impl TerminalMirror {
         if self.size() == (cols, rows) {
             return;
         }
-        self.client.resize(
-            &self.session_id,
-            self.subscriber_id.load(Ordering::Relaxed),
+        self.shared.client.resize(
+            &self.shared.session_id,
+            self.shared.subscriber_id.load(Ordering::Relaxed),
             cols,
             rows,
         );
@@ -2204,7 +2503,7 @@ impl TerminalMirror {
         {
             let _ = rx.recv();
         }
-        (self.waker)();
+        (self.shared.waker)();
     }
 
     pub fn scroll_to_bottom(&self) {
@@ -2236,7 +2535,7 @@ impl TerminalMirror {
         {
             let _ = rx.recv();
         }
-        (self.waker)();
+        (self.shared.waker)();
     }
 
     pub fn update_selection(&self, point: GridPoint, side: Side) -> bool {
@@ -2251,7 +2550,7 @@ impl TerminalMirror {
             .is_ok()
             && rx.recv().unwrap_or(false);
         if updated {
-            (self.waker)();
+            (self.shared.waker)();
         }
         updated
     }
@@ -2264,7 +2563,7 @@ impl TerminalMirror {
             .is_ok()
             && rx.recv().unwrap_or(false);
         if cleared {
-            (self.waker)();
+            (self.shared.waker)();
         }
         cleared
     }
@@ -2313,7 +2612,8 @@ impl TerminalMirror {
     /// is one. `None` for any other runtime, for a shell that has not
     /// reported, and for a directory removed since its report.
     pub fn live_cwd(&self) -> Option<PathBuf> {
-        self.metadata
+        self.shared
+            .metadata
             .lock()
             .unwrap()
             .live_cwd
@@ -2334,10 +2634,11 @@ impl TerminalMirror {
         point: GridPoint,
         context: &FileLinkContext,
     ) -> Option<TerminalLink> {
-        let live = self.metadata.lock().unwrap().live_cwd.clone();
+        let live = self.shared.metadata.lock().unwrap().live_cwd.clone();
         let spawn = self.link_cwd.get_or_init(|| {
-            self.client
-                .terminal_link_cwd(&self.session_id)
+            self.shared
+                .client
+                .terminal_link_cwd(&self.shared.session_id)
                 .ok()
                 .flatten()
         });
@@ -2422,7 +2723,7 @@ impl TerminalMirror {
         {
             let _ = rx.recv();
         }
-        (self.waker)();
+        (self.shared.waker)();
     }
 }
 
@@ -2435,11 +2736,30 @@ pub(crate) fn finish_parsed_chunk_vt(
     wrote_visible: bool,
     seq: u64,
 ) {
+    finish_parsed_chunk_paint(
+        sequence,
+        term,
+        !render_held && view_has_visible_paint(view),
+        render_held,
+        was_tui_ready,
+        wrote_visible,
+        seq,
+    );
+}
+
+fn finish_parsed_chunk_paint(
+    sequence: &mut SequenceState,
+    term: &vt::Terminal,
+    has_paint: bool,
+    render_held: bool,
+    was_tui_ready: bool,
+    wrote_visible: bool,
+    seq: u64,
+) {
     update_tui_ready_vt(sequence, term, render_held, was_tui_ready, seq);
     if render_held {
         return;
     }
-    let has_paint = view_has_visible_paint(view);
     if sequence.first_paint_seq == 0 && has_paint {
         sequence.first_paint_seq = seq;
     }
@@ -2566,7 +2886,7 @@ impl TerminalBridge {
             let mirrors: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
             for mirror in mirrors {
                 if let Err(error) = mirror.reattach() {
-                    log::debug!("reattach {}: {error}", mirror.session_id);
+                    log::debug!("reattach {}: {error}", mirror.session_id());
                 }
             }
             if let Err(error) = self.attach_live_sessions() {
@@ -2675,6 +2995,14 @@ impl TestGridObserver {
 #[cfg(any(test, feature = "test-support"))]
 impl TerminalMirror {
     pub fn test_stop_frames(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(MirrorCommand::StopFrames { reply: tx })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
         if let Some(worker) = self.frame_worker.lock().unwrap().take() {
             {
                 let state = worker.state.lock().unwrap();
@@ -2696,7 +3024,7 @@ impl TerminalMirror {
     }
 
     pub fn viewer_count(&self) -> usize {
-        self.viewers.load(Ordering::Acquire)
+        self.shared.viewers.load(Ordering::Acquire)
     }
 
     pub fn test_is_screen_locked(&self) -> bool {

@@ -1865,10 +1865,13 @@ fn da1_has_one_reply_with_zero_one_and_two_mirrors() {
                 .unwrap()
             })
             .collect();
-        runtime.push_output(b"\x1b[c");
-        assert!(wait_until(Duration::from_secs(5), || !runtime
+        runtime.push_output(b"\x1b[c\x1b[>c\x1b[=c");
+        assert!(wait_until(Duration::from_secs(5), || runtime
             .writes()
-            .is_empty()));
+            .iter()
+            .filter(|bytes| !bytes.is_empty())
+            .count()
+            >= 3));
         core.sessions
             .terminal_model(&spawned.id)
             .unwrap()
@@ -1882,7 +1885,11 @@ fn da1_has_one_reply_with_zero_one_and_two_mirrors() {
                 .into_iter()
                 .filter(|bytes| !bytes.is_empty())
                 .collect::<Vec<_>>(),
-            vec![b"\x1b[?6c".to_vec()],
+            vec![
+                b"\x1b[?6c".to_vec(),
+                b"\x1b[>0;2600;1c".to_vec(),
+                b"\x1bP!|00000000\x1b\\".to_vec(),
+            ],
             "{mirror_count} mirrors"
         );
         core.sessions.kill(&spawned.id).unwrap();
@@ -2525,6 +2532,7 @@ fn companion_snapshot_rep_continuation_fixtures_match_host() {
                 &runner_core::protocol::terminal::TerminalSnapshot {
                     seq: snap.seq,
                     format: runner_core::protocol::terminal::SnapshotFormat::Vt,
+                    unavailable: false,
                     cols: snap.cols,
                     rows: snap.rows,
                     bytes: snap.data.0,

@@ -236,6 +236,7 @@ impl Core for Fake {
                 seq: subscriber_id * 10,
                 activity: None,
                 format: Default::default(),
+                unavailable: false,
                 cols: 80,
                 rows: 24,
                 controller: TerminalController::Desktop,

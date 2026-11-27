@@ -327,6 +327,7 @@ fn reconnect_cancels_an_idle_subscription_replaced_by_resync() {
                 snapshot: runner_core::protocol::terminal::TerminalSnapshot {
                     seq: 0,
                     format: Default::default(),
+                    unavailable: false,
                     cols: 80,
                     rows: 24,
                     bytes: Vec::new(),
@@ -539,6 +540,7 @@ impl runner_core::protocol::Transport for ScriptedHost {
             snapshot: TerminalSnapshot {
                 seq: 0,
                 format: Default::default(),
+                unavailable: false,
                 cols: 80,
                 rows: 24,
                 bytes: Vec::new(),
@@ -788,6 +790,7 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
                 snapshot: TerminalSnapshot {
                     seq: 0,
                     format: Default::default(),
+                    unavailable: false,
                     cols: 20,
                     rows: 5,
                     bytes: Vec::new(),
@@ -900,10 +903,10 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
             state.history_lines
         );
         assert_eq!(state.display_offset, state.history_lines, "{burst}");
-        let moved = mark.moved_since(mirror.scroll_mark()).unwrap();
-        assert!(
-            moved >= (state.history_lines + state.screen_lines) as i32,
-            "single-write overflow should advance past retained grid: moved={moved} state={state:?}"
+        assert_eq!(
+            mark.moved_since(mirror.scroll_mark()),
+            Some(burst as i32),
+            "single-write overflow should track exact scrolled rows: burst={burst} state={state:?}"
         );
         drop(hold);
         mirror.scroll_to_bottom();
@@ -1634,6 +1637,7 @@ fn snapshot_mirror(seq: u64, chunks: &[&[u8]]) -> Arc<TerminalMirror> {
     let snapshot = TerminalSnapshot {
         seq,
         format: SnapshotFormat::Vt,
+        unavailable: false,
         cols: 80,
         rows: 24,
         bytes: crate::snapshot::serialize(&term, &unfinished),
@@ -3256,19 +3260,29 @@ fn benchmark_25_open_sessions_memory_threads_and_latency() {
         fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
     }
 
+    type SharedFrameSink = Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>;
+
+    struct BenchQueue {
+        sink: Mutex<Option<SharedFrameSink>>,
+    }
     struct BenchFrames {
-        rx: mpsc::Receiver<std::result::Result<TerminalFrame, ClientError>>,
-        tx: mpsc::Sender<std::result::Result<TerminalFrame, ClientError>>,
+        queue: Arc<BenchQueue>,
     }
     impl TerminalSubscription for BenchFrames {
         fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
-            self.rx.recv().map_err(|_| ClientError::msg("closed"))?
+            Err(ClientError::msg("push-only bench frames"))
         }
         fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
-            let tx = self.tx.clone();
+            let queue = Arc::clone(&self.queue);
             Arc::new(move || {
-                let _ = tx.send(Err(ClientError::msg("cancelled")));
+                if let Some(sink) = queue.sink.lock().unwrap().take() {
+                    let _ = sink(None);
+                }
             })
+        }
+        fn install_sink(&mut self, sink: runner_core::protocol::terminal::FrameSink) -> bool {
+            *self.queue.sink.lock().unwrap() = Some(Arc::from(sink));
+            true
         }
     }
 
@@ -3320,7 +3334,7 @@ fn benchmark_25_open_sessions_memory_threads_and_latency() {
     let host: Arc<dyn TerminalHost> = Arc::new(BenchHost);
     let mut models = Vec::with_capacity(SESSIONS);
     let mut mirrors = Vec::with_capacity(SESSIONS);
-    let mut frame_txs = Vec::with_capacity(SESSIONS);
+    let mut queues = Vec::with_capacity(SESSIONS);
 
     for i in 0..SESSIONS {
         let id = format!("bench-{i:02}");
@@ -3333,20 +3347,24 @@ fn benchmark_25_open_sessions_memory_threads_and_latency() {
         )
         .unwrap();
         let initial_snap = model.snapshot(0);
-        let (tx, rx) = mpsc::channel();
+        let queue = Arc::new(BenchQueue {
+            sink: Mutex::new(None),
+        });
         let transport = Arc::new(BenchTransport {
             snapshot: Mutex::new(Some(initial_snap)),
-            frames: Mutex::new(Some(BenchFrames { rx, tx: tx.clone() })),
+            frames: Mutex::new(Some(BenchFrames {
+                queue: Arc::clone(&queue),
+            })),
         });
         let mirror =
             TerminalMirror::attach(DaemonClient::new(transport), id, Arc::new(|| {})).unwrap();
         models.push(model);
         mirrors.push(mirror);
-        frame_txs.push(tx);
+        queues.push(queue);
     }
     let (idle_rss, idle_threads) = process_rss_kib_and_threads();
 
-    // Feed 2,000 realistic colored lines into each model & mirror.
+    // Feed 2,000 realistic colored lines into each model & mirror (hidden first).
     let mut payload = Vec::with_capacity(HISTORY_LINES * 96);
     for line in 0..HISTORY_LINES {
         payload.extend_from_slice(
@@ -3356,24 +3374,18 @@ fn benchmark_25_open_sessions_memory_threads_and_latency() {
             .as_bytes(),
         );
     }
-    for (idx, (model, mirror)) in models.iter().zip(mirrors.iter()).enumerate() {
+    for (model, mirror) in models.iter().zip(mirrors.iter()) {
         model.feed_output(1, &payload);
         mirror.test_feed(1, &payload);
-        let _ = idx;
     }
     let (populated_rss, populated_threads) = process_rss_kib_and_threads();
 
-    // Measure actor latencies across all 25 active sessions.
+    // 1. Hidden mirrors (`viewers == 0`): lazy viewport publishing skips RenderState::update.
     let mut model_feed_us = Vec::with_capacity(SESSIONS * 20);
-    let mut mirror_feed_us = Vec::with_capacity(SESSIONS * 20);
-    let mut paint_read_ns = Vec::with_capacity(SESSIONS * 40);
-    let mut encode_us = Vec::with_capacity(SESSIONS);
-    let mut decode_us = Vec::with_capacity(SESSIONS);
-    let mut snap_sizes = Vec::with_capacity(SESSIONS);
-
+    let mut hidden_mirror_feed_us = Vec::with_capacity(SESSIONS * 20);
     for round in 0..20u64 {
         let seq = 2 + round;
-        let line = format!("\x1b[33mround {round:02}\x1b[0m hello from actor benchmark\r\n");
+        let line = format!("\x1b[33mhidden {round:02}\x1b[0m hello from hidden benchmark\r\n");
         for (model, mirror) in models.iter().zip(mirrors.iter()) {
             let t0 = Instant::now();
             model.feed_output(seq, line.as_bytes());
@@ -3381,7 +3393,21 @@ fn benchmark_25_open_sessions_memory_threads_and_latency() {
 
             let t1 = Instant::now();
             mirror.test_feed(seq, line.as_bytes());
-            mirror_feed_us.push(t1.elapsed().as_secs_f64() * 1e6);
+            hidden_mirror_feed_us.push(t1.elapsed().as_secs_f64() * 1e6);
+        }
+    }
+
+    // 2. Visible mirrors (`viewers == 1`): publish ViewportSnapshot per output chunk + lock-free paint reads.
+    let views: Vec<_> = mirrors.iter().map(|m| m.view()).collect();
+    let mut visible_mirror_feed_us = Vec::with_capacity(SESSIONS * 20);
+    let mut paint_read_ns = Vec::with_capacity(SESSIONS * 40);
+    for round in 0..20u64 {
+        let seq = 30 + round;
+        let line = format!("\x1b[33mvisible {round:02}\x1b[0m hello from visible benchmark\r\n");
+        for mirror in &mirrors {
+            let t1 = Instant::now();
+            mirror.test_feed(seq, line.as_bytes());
+            visible_mirror_feed_us.push(t1.elapsed().as_secs_f64() * 1e6);
 
             for _ in 0..2 {
                 let t2 = Instant::now();
@@ -3391,7 +3417,11 @@ fn benchmark_25_open_sessions_memory_threads_and_latency() {
             }
         }
     }
+    drop(views);
 
+    let mut encode_us = Vec::with_capacity(SESSIONS);
+    let mut decode_us = Vec::with_capacity(SESSIONS);
+    let mut snap_sizes = Vec::with_capacity(SESSIONS);
     for model in &models {
         let t0 = Instant::now();
         let snap = model.snapshot(100);
@@ -3410,37 +3440,40 @@ fn benchmark_25_open_sessions_memory_threads_and_latency() {
         xs[idx]
     };
 
+    drop(mirrors);
+    drop(queues);
+    for model in &models {
+        for worker in model.stop_workers() {
+            worker.join().unwrap();
+        }
+    }
+    drop(models);
+    let (_after_rss, after_threads) = process_rss_kib_and_threads();
+
     println!(
         "bench_25_sessions: base_rss_kib={base_rss} base_threads={base_threads} \
          idle_rss_kib={idle_rss} idle_delta_mib={:.2} idle_threads={idle_threads} \
          populated_rss_kib={populated_rss} populated_delta_mib={:.2} populated_threads={populated_threads} \
+         after_shutdown_threads={after_threads} \
          model_feed_p50_us={:.1} model_feed_p99_us={:.1} \
-         mirror_feed_p50_us={:.1} mirror_feed_p99_us={:.1} \
+         hidden_mirror_feed_p50_us={:.1} hidden_mirror_feed_p99_us={:.1} \
+         visible_mirror_feed_p50_us={:.1} visible_mirror_feed_p99_us={:.1} \
          paint_read_p50_ns={:.0} paint_read_p99_ns={:.0} \
          snap_bytes_avg={} snap_encode_p50_us={:.1} snap_decode_p50_us={:.1}",
         (idle_rss.saturating_sub(base_rss)) as f64 / 1024.0,
         (populated_rss.saturating_sub(base_rss)) as f64 / 1024.0,
         pct(&mut model_feed_us, 0.50),
         pct(&mut model_feed_us, 0.99),
-        pct(&mut mirror_feed_us, 0.50),
-        pct(&mut mirror_feed_us, 0.99),
+        pct(&mut hidden_mirror_feed_us, 0.50),
+        pct(&mut hidden_mirror_feed_us, 0.99),
+        pct(&mut visible_mirror_feed_us, 0.50),
+        pct(&mut visible_mirror_feed_us, 0.99),
         pct(&mut paint_read_ns, 0.50),
         pct(&mut paint_read_ns, 0.99),
         snap_sizes.iter().sum::<usize>() / snap_sizes.len().max(1),
         pct(&mut encode_us, 0.50),
         pct(&mut decode_us, 0.50),
     );
-
-    drop(frame_txs);
-    for mirror in &mirrors {
-        mirror.test_stop_frames();
-    }
-    drop(mirrors);
-    for model in &models {
-        for worker in model.stop_workers() {
-            worker.join().unwrap();
-        }
-    }
 }
 
 #[test]
@@ -3475,6 +3508,7 @@ fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
                 snapshot: TerminalSnapshot {
                     seq: 0,
                     format: Default::default(),
+                    unavailable: false,
                     cols: self.cols,
                     rows: self.rows,
                     bytes: Vec::new(),
@@ -3534,4 +3568,831 @@ fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
     assert_eq!(wrapped.selection_text().as_deref(), Some("A       BCDE"));
     drop(tx2);
     wrapped.test_stop_frames();
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    pred()
+}
+
+#[test]
+fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    type SharedFrameSink = Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>;
+
+    struct PushQueue {
+        sink: Mutex<Option<SharedFrameSink>>,
+    }
+    impl PushQueue {
+        fn push(&self, frame: TerminalFrame) {
+            if let Some(sink) = self.sink.lock().unwrap().as_ref() {
+                let _ = sink(Some(frame));
+            }
+        }
+    }
+    struct PushFrames(Arc<PushQueue>);
+    impl TerminalSubscription for PushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("push-only"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            let q = Arc::clone(&self.0);
+            Arc::new(move || {
+                if let Some(sink) = q.sink.lock().unwrap().take() {
+                    let _ = sink(None);
+                }
+            })
+        }
+        fn install_sink(&mut self, sink: FrameSink) -> bool {
+            *self.0.sink.lock().unwrap() = Some(Arc::from(sink));
+            true
+        }
+    }
+
+    struct Host;
+    impl TerminalHost for Host {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    let model = TerminalModel::new(
+        Arc::new(Host),
+        "unavail".into(),
+        20,
+        4,
+        ModelOptions::default(),
+    )
+    .unwrap();
+    model.feed_output(1, b"KEEPME");
+    let good_snap = model.snapshot(1);
+    assert!(!good_snap.unavailable);
+    assert_eq!(good_snap.format, SnapshotFormat::GhosttyBinary);
+    assert_eq!(good_snap.preceding_char, None);
+
+    // Unfinished sequence past the 64 KiB continuation cap marks both snapshot
+    // formats unavailable while keeping the model's screen intact.
+    model.feed_output(2, b"\x1b]2;");
+    model.feed_output(3, &vec![b'x'; 65_537]);
+    assert_eq!(model.visible_lines()[0], "KEEPME");
+    let unavail_bin = model.snapshot(3);
+    assert!(unavail_bin.unavailable);
+    assert!(unavail_bin.bytes.is_empty());
+    assert!(crate::replay::Terminal::from_snapshot(&unavail_bin).is_err());
+    let unavail_vt = model.snapshot_with_history(3, 0);
+    assert!(unavail_vt.unavailable);
+    assert!(unavail_vt.bytes.is_empty());
+    assert!(crate::replay::Terminal::from_snapshot(&unavail_vt).is_err());
+    assert!(!model.take_resync_needed());
+
+    // Reaching VT ground signals `take_resync_needed()` once so waiting mirrors
+    // receive `TerminalFrame::Resync` and recover.
+    model.feed_output(4, b"\x18MORE");
+    assert!(model.take_resync_needed());
+    assert!(!model.take_resync_needed());
+    let recovered_snap = model.snapshot(4);
+    assert!(!recovered_snap.unavailable);
+
+    // Corrupt binary snapshot on initial attach fails loudly.
+    struct SingleSnapTransport(Mutex<Option<TerminalSnapshot>>);
+    impl Transport for SingleSnapTransport {
+        fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
+            Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: self.0.lock().unwrap().take().unwrap(),
+                frames: Box::new(PushFrames(Arc::new(PushQueue {
+                    sink: Mutex::new(None),
+                }))),
+            })
+        }
+    }
+    let mut corrupt = good_snap.clone();
+    corrupt.bytes = b"not-a-valid-snapshot".to_vec();
+    assert!(TerminalMirror::attach(
+        DaemonClient::new(Arc::new(SingleSnapTransport(Mutex::new(Some(
+            corrupt.clone()
+        ))))),
+        "corrupt-init".into(),
+        Arc::new(|| {}),
+    )
+    .is_err());
+
+    // On resync, an unavailable or corrupt snapshot retains the prior good view
+    // and does not advance `last_seq`, then recovers once a valid snapshot arrives.
+    struct SequenceTransport {
+        snaps: Mutex<std::collections::VecDeque<TerminalSnapshot>>,
+        queues: Mutex<Vec<Arc<PushQueue>>>,
+    }
+    impl Transport for SequenceTransport {
+        fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
+            Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            let snap = self.snaps.lock().unwrap().pop_front().unwrap();
+            let q = Arc::new(PushQueue {
+                sink: Mutex::new(None),
+            });
+            self.queues.lock().unwrap().push(Arc::clone(&q));
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: snap,
+                frames: Box::new(PushFrames(q)),
+            })
+        }
+    }
+
+    let transport = Arc::new(SequenceTransport {
+        snaps: Mutex::new(
+            vec![good_snap, unavail_bin, corrupt, recovered_snap]
+                .into_iter()
+                .collect(),
+        ),
+        queues: Mutex::new(Vec::new()),
+    });
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(transport.clone()),
+        "resync-keep".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _view = mirror.view();
+    assert_eq!(mirror.visible_lines()[0], "KEEPME");
+    assert_eq!(mirror.output_activity().last_seq, 1);
+
+    // 1. Resync receives unavailable snapshot -> keeps KEEPME and seq=1.
+    transport.queues.lock().unwrap()[0].push(TerminalFrame::Resync);
+    assert!(wait_until(Duration::from_secs(2), || {
+        transport.queues.lock().unwrap().len() >= 2
+    }));
+    assert_eq!(mirror.visible_lines()[0], "KEEPME");
+    assert_eq!(mirror.output_activity().last_seq, 1);
+
+    // 2. Resync receives corrupt binary snapshot -> keeps KEEPME and seq=1.
+    transport.queues.lock().unwrap()[1].push(TerminalFrame::Resync);
+    assert!(wait_until(Duration::from_secs(2), || {
+        transport.queues.lock().unwrap().len() >= 3
+    }));
+    assert_eq!(mirror.visible_lines()[0], "KEEPME");
+    assert_eq!(mirror.output_activity().last_seq, 1);
+
+    // 3. Resync receives recovered snapshot -> updates to KEEPME + MORE at seq=4.
+    transport.queues.lock().unwrap()[2].push(TerminalFrame::Resync);
+    assert!(wait_until(Duration::from_secs(2), || {
+        mirror.output_activity().last_seq == 4
+    }));
+    assert_eq!(mirror.visible_lines()[0], "KEEPMEMORE");
+
+    drop(mirror);
+    for worker in model.stop_workers() {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn companion_vt_snapshot_preserves_primary_screen_soft_wraps_and_rep_through_mirror() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    struct NoopFrames;
+    impl TerminalSubscription for NoopFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: FrameSink) -> bool {
+            true
+        }
+    }
+    struct SnapTransport(Mutex<Option<TerminalSnapshot>>);
+    impl Transport for SnapTransport {
+        fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
+            Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: self.0.lock().unwrap().take().unwrap(),
+                frames: Box::new(NoopFrames),
+            })
+        }
+    }
+    struct Host;
+    impl TerminalHost for Host {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    // 1. Alternate screen active: companion VT snapshot restores BOTH alt screen
+    //    and primary screen (including scrollback history) on `TerminalMirror`.
+    let model = TerminalModel::new(
+        Arc::new(Host),
+        "alt-v1".into(),
+        20,
+        4,
+        ModelOptions::default(),
+    )
+    .unwrap();
+    model.feed_output(
+        1,
+        b"hist0\r\nhist1\r\nhist2\r\nhist3\r\nhist4\r\nKEEPME\x1b[?1049hALT",
+    );
+    let snap = model.snapshot_with_history(1, 10);
+    assert_eq!(snap.format, SnapshotFormat::Vt);
+    assert!(!snap.unavailable);
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(Arc::new(SnapTransport(Mutex::new(Some(snap))))),
+        "alt-v1-mirror".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    assert_eq!(mirror.visible_lines(), model.visible_lines());
+    mirror.test_feed(2, b"\x1b[?1049l");
+    model.feed_output(2, b"\x1b[?1049l");
+    assert_eq!(mirror.visible_lines(), model.visible_lines());
+    assert!(mirror.visible_lines().iter().any(|l| l == "KEEPME"));
+    assert_eq!(mirror.scroll_state().history_lines, 2);
+    mirror.with_screen(|screen| {
+        assert_eq!(screen.view().row_to_string(Line(-2)), "hist0");
+        assert_eq!(screen.view().row_to_string(Line(-1)), "hist1");
+    });
+    drop(mirror);
+    for worker in model.stop_workers() {
+        worker.join().unwrap();
+    }
+
+    // 2. Soft-wrapped primary line reflows identically to host when widened on `TerminalMirror`.
+    let model = TerminalModel::new(
+        Arc::new(Host),
+        "wrap-v1".into(),
+        8,
+        4,
+        ModelOptions::default(),
+    )
+    .unwrap();
+    model.feed_output(1, b"abcdefghijklmnopq");
+    let snap = model.snapshot_with_history(1, 0);
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(Arc::new(SnapTransport(Mutex::new(Some(snap))))),
+        "wrap-v1-mirror".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    model.resize(20, 4);
+    mirror.resize_local(20, 4);
+    assert_eq!(mirror.visible_lines(), model.visible_lines());
+    assert_eq!(mirror.visible_lines()[0], "abcdefghijklmnopq");
+    drop(mirror);
+    for worker in model.stop_workers() {
+        worker.join().unwrap();
+    }
+
+    // 3. Split CSI + REP (`abcccc`) still works through real `TerminalMirror` restore.
+    let model = TerminalModel::new(
+        Arc::new(Host),
+        "rep-v1".into(),
+        20,
+        4,
+        ModelOptions::default(),
+    )
+    .unwrap();
+    model.feed_output(1, b"abc\x1b[3");
+    let snap = model.snapshot_with_history(1, 0);
+    assert_eq!(snap.preceding_char, Some('c'));
+    assert_eq!(snap.unfinished_len, 3);
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(Arc::new(SnapTransport(Mutex::new(Some(snap))))),
+        "rep-v1-mirror".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    mirror.test_feed(2, b"b");
+    assert_eq!(mirror.visible_lines()[0], "abcccc");
+    drop(mirror);
+    for worker in model.stop_workers() {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn dec_2026_preserves_pre_hold_output_in_same_chunk_and_freezes_resync_while_held() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    type SharedFrameSink = Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>;
+
+    struct PushQueue {
+        sink: Mutex<Option<SharedFrameSink>>,
+    }
+    impl PushQueue {
+        fn push(&self, frame: TerminalFrame) {
+            if let Some(sink) = self.sink.lock().unwrap().as_ref() {
+                let _ = sink(Some(frame));
+            }
+        }
+    }
+    struct PushFrames(Arc<PushQueue>);
+    impl TerminalSubscription for PushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("push-only"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, sink: FrameSink) -> bool {
+            *self.0.sink.lock().unwrap() = Some(Arc::from(sink));
+            true
+        }
+    }
+    struct SequenceTransport {
+        snaps: Mutex<std::collections::VecDeque<TerminalSnapshot>>,
+        queues: Mutex<Vec<Arc<PushQueue>>>,
+    }
+    impl Transport for SequenceTransport {
+        fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
+            Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            let snap = self.snaps.lock().unwrap().pop_front().unwrap();
+            let q = Arc::new(PushQueue {
+                sink: Mutex::new(None),
+            });
+            self.queues.lock().unwrap().push(Arc::clone(&q));
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: snap,
+                frames: Box::new(PushFrames(q)),
+            })
+        }
+    }
+    struct Host;
+    impl TerminalHost for Host {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    let model = TerminalModel::new(
+        Arc::new(Host),
+        "sync-m".into(),
+        20,
+        4,
+        ModelOptions::default(),
+    )
+    .unwrap();
+    let init_snap = model.snapshot(0);
+    model.feed_output(1, b"BASE");
+    model.feed_output(2, b"VISIBLE\x1b[?2026hHELD");
+    let mid_hold_snap = model.snapshot(2);
+
+    let transport = Arc::new(SequenceTransport {
+        snaps: Mutex::new(vec![init_snap, mid_hold_snap].into_iter().collect()),
+        queues: Mutex::new(Vec::new()),
+    });
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(transport.clone()),
+        "sync-mirror".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _view = mirror.view();
+
+    // 1. Pre-hold bytes in the same chunk as `CSI ? 2026 h` appear immediately
+    //    while post-hold bytes stay hidden until `CSI ? 2026 l`.
+    mirror.test_feed(1, b"BASE");
+    mirror.test_feed(2, b"VISIBLE\x1b[?2026hHELD");
+    assert_eq!(
+        mirror.viewport_snapshot().view().visible_lines()[0],
+        "BASEVISIBLE"
+    );
+    mirror.test_feed(3, b"\x1b[?2026l");
+    assert_eq!(
+        mirror.viewport_snapshot().view().visible_lines()[0],
+        "BASEVISIBLEHELD"
+    );
+
+    // 2. Large (>64 KiB) synchronized update stays frozen on the pre-hold frame
+    //    until its end marker arrives.
+    let mut big = b"\x1b[?2026h\x1b[2J\x1b[H".to_vec();
+    big.extend(std::iter::repeat_n(b'X', 70_000));
+    mirror.test_feed(4, &big);
+    assert_eq!(
+        mirror.viewport_snapshot().view().visible_lines()[0],
+        "BASEVISIBLEHELD"
+    );
+    mirror.test_feed(5, b"\x1b[HAFTERBIG\x1b[?2026l");
+    assert!(mirror.viewport_snapshot().view().visible_lines()[0].starts_with("AFTERBIG"));
+
+    // 3. Resync to a snapshot taken mid-DEC-2026 keeps the prior committed
+    //    frame frozen instead of exposing `HELD`, then flushes at the deadline.
+    transport.queues.lock().unwrap()[0].push(TerminalFrame::Resync);
+    assert!(wait_until(Duration::from_secs(2), || {
+        transport.queues.lock().unwrap().len() >= 2
+    }));
+    let before_flush = mirror.viewport_snapshot().view().visible_lines()[0].clone();
+    assert!(
+        before_flush.starts_with("AFTERBIG"),
+        "resync mid-hold exposed torn frame: {before_flush:?}"
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        mirror.viewport_snapshot().view().visible_lines()[0] == "BASEVISIBLEHELD"
+    }));
+
+    drop(mirror);
+    for worker in model.stop_workers() {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn post_invalidation_osc_7501_accepts_subsequent_report_in_same_or_split_chunk() {
+    struct Host;
+    impl TerminalHost for Host {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    let cases: &[(&str, &[u8], &[u8])] = &[
+        (
+            "can-abort",
+            b"\x1b]7501;state=working:id=old",
+            b"\x18\x1b]7501;state=blocked:id=new\x07",
+        ),
+        (
+            "sub-abort",
+            b"\x1b]7501;state=working:id=old",
+            b"\x1a\x1b]7501;state=blocked:id=new\x07",
+        ),
+        (
+            "bel-valid-old",
+            b"\x1b]7501;state=working:id=old",
+            b"\x07\x1b]7501;state=blocked:id=new\x07",
+        ),
+        (
+            "bel-invalid-old",
+            b"\x1b]7501;state=bogus:id=old",
+            b"\x07\x1b]7501;state=blocked:id=new\x07",
+        ),
+        (
+            "st-valid-old",
+            b"\x1b]7501;state=working:id=old",
+            b"\x1b\\\x1b]7501;state=blocked:id=new\x07",
+        ),
+        (
+            "esc-starts-next-osc",
+            b"\x1b]7501;state=working:id=old",
+            b"\x1b]7501;state=blocked:id=new\x07",
+        ),
+    ];
+
+    for (name, prefix, suffix) in cases {
+        // Single-chunk post-invalidation delivery.
+        let model = TerminalModel::new(
+            Arc::new(Host),
+            format!("7501-{name}"),
+            40,
+            4,
+            ModelOptions::default(),
+        )
+        .unwrap();
+        model.feed_output(1, prefix);
+        model.invalidate_program_status();
+        model.feed_output(2, suffix);
+        let statuses = model.take_program_statuses();
+        assert_eq!(statuses.len(), 1, "{name} single-chunk");
+        assert_eq!(
+            statuses[0].1.current.as_ref().map(|r| r.id.as_str()),
+            Some("new"),
+            "{name} single-chunk"
+        );
+        for w in model.stop_workers() {
+            w.join().unwrap();
+        }
+
+        // Every 1-byte split of the post-invalidation suffix yields the exact same result.
+        for split in 1..suffix.len() {
+            let model = TerminalModel::new(
+                Arc::new(Host),
+                format!("7501-{name}-{split}"),
+                40,
+                4,
+                ModelOptions::default(),
+            )
+            .unwrap();
+            model.feed_output(1, prefix);
+            model.invalidate_program_status();
+            model.feed_output(2, &suffix[..split]);
+            model.feed_output(3, &suffix[split..]);
+            let statuses = model.take_program_statuses();
+            assert_eq!(statuses.len(), 1, "{name} split={split}");
+            assert_eq!(
+                statuses[0].1.current.as_ref().map(|r| r.id.as_str()),
+                Some("new"),
+                "{name} split={split}"
+            );
+            for w in model.stop_workers() {
+                w.join().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn title_stack_da1_da2_da3_and_kitty_keyboard_bit0_cap_match_contract() {
+    struct RecordingHost {
+        replies: Mutex<Vec<Vec<u8>>>,
+        titles: Mutex<Vec<String>>,
+    }
+    impl TerminalHost for RecordingHost {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, bytes: &[u8]) -> Result<()> {
+            self.replies.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, title: &str) -> Result<()> {
+            self.titles.lock().unwrap().push(title.to_owned());
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    let host = Arc::new(RecordingHost {
+        replies: Mutex::default(),
+        titles: Mutex::default(),
+    });
+    let model = TerminalModel::new(
+        host.clone(),
+        "da-title-kitty".into(),
+        40,
+        4,
+        ModelOptions::default(),
+    )
+    .unwrap();
+
+    // Title push/pop honors xterm 0/2 params and ignores 1 (icon-only).
+    model.feed_output(
+        1,
+        b"\x1b]2;oldtitle\x07\x1b[22;0t\x1b]2;newtitle\x07\x1b[22;1t\x1b[23;1t\x1b[23;0t",
+    );
+    model.flush_events();
+    assert_eq!(model.title(), "oldtitle");
+    assert_eq!(
+        *host.titles.lock().unwrap(),
+        vec![
+            "oldtitle".to_owned(),
+            "newtitle".to_owned(),
+            "oldtitle".to_owned()
+        ]
+    );
+
+    // DA1, DA2, DA3 each produce exactly one reply from the model.
+    model.feed_output(2, b"\x1b[c\x1b[>c\x1b[=c");
+    model.flush_events();
+    assert_eq!(
+        *host.replies.lock().unwrap(),
+        vec![
+            b"\x1b[?6c".to_vec(),
+            b"\x1b[>0;2600;1c".to_vec(),
+            b"\x1bP!|00000000\x1b\\".to_vec(),
+        ]
+    );
+
+    // Kitty keyboard bit-0 cap across queries, exported VT snapshots, and stack inspection.
+    host.replies.lock().unwrap().clear();
+    model.feed_output(3, b"\x1b[>31u\x1b[?u\x1b[>30u\x1b[?u\x1b[<u\x1b[?u");
+    model.flush_events();
+    assert_eq!(
+        *host.replies.lock().unwrap(),
+        vec![
+            b"\x1b[?1u".to_vec(),
+            b"\x1b[?0u".to_vec(),
+            b"\x1b[?1u".to_vec()
+        ]
+    );
+    let vt_snap = model.snapshot_with_history(3, 0);
+    let vt_text = String::from_utf8_lossy(&vt_snap.bytes);
+    assert!(
+        !vt_text.contains("\x1b[=31;1u") && !vt_text.contains("\x1b[=30;1u"),
+        "companion VT snapshot leaked uncapped Kitty flags: {vt_text:?}"
+    );
+    assert!(vt_text.contains("\x1b[=1;1u"));
+    model.with_screen(|screen| {
+        let state = screen.snapshot_state();
+        assert!(
+            state.keyboard_mode_stack.iter().all(|&f| f <= 1),
+            "uncapped stack: {:?}",
+            state.keyboard_mode_stack
+        );
+    });
+
+    // Mirror emits zero replies for DA1/DA2/DA3.
+    let mut replay = crate::replay::Terminal::new(40, 4);
+    replay.advance(b"\x1b]2;A\x07\x1b[22;2t\x1b]2;B\x07");
+    assert_eq!(replay.snapshot_state().title.as_deref(), Some("B"));
+    assert_eq!(replay.snapshot_state().title_stack, vec![Some("A".into())]);
+    replay.advance(b"\x1b[23;2t");
+    assert_eq!(replay.snapshot_state().title.as_deref(), Some("A"));
+    assert!(replay.snapshot_state().title_stack.is_empty());
+
+    for worker in model.stop_workers() {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn mirror_push_sink_uses_one_thread_publishes_lazily_and_exits_cleanly_on_drop() {
+    use runner_core::protocol::terminal::{
+        FrameSink, TerminalAttachment, TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+
+    type SharedFrameSink = Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>;
+
+    struct PushQueue {
+        sink: Mutex<Option<SharedFrameSink>>,
+        dropped: Arc<AtomicBool>,
+    }
+    struct PushFrames(Arc<PushQueue>);
+    impl Drop for PushFrames {
+        fn drop(&mut self) {
+            self.0.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+    impl TerminalSubscription for PushFrames {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("push-only"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, sink: FrameSink) -> bool {
+            *self.0.sink.lock().unwrap() = Some(Arc::from(sink));
+            true
+        }
+    }
+    struct PushTransport {
+        queue: Arc<PushQueue>,
+    }
+    impl Transport for PushTransport {
+        fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
+            Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            unreachable!()
+        }
+        fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: TerminalSnapshot {
+                    seq: 0,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 20,
+                    rows: 4,
+                    bytes: Vec::new(),
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+                frames: Box::new(PushFrames(Arc::clone(&self.queue))),
+            })
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let queue = Arc::new(PushQueue {
+        sink: Mutex::new(None),
+        dropped: Arc::clone(&dropped),
+    });
+    let mirror = TerminalMirror::attach(
+        DaemonClient::new(Arc::new(PushTransport {
+            queue: Arc::clone(&queue),
+        })),
+        "push-one-thread".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    // Push subscription runs on MirrorActor with no fallback FrameWorker thread.
+    assert!(mirror.frame_worker.lock().unwrap().is_none());
+
+    // Hidden mirror (`viewers == 0`) marks viewport dirty without publishing on each chunk.
+    queue.sink.lock().unwrap().as_ref().unwrap()(Some(TerminalFrame::Output {
+        seq: 1,
+        bytes: b"HIDDEN_LINE".to_vec(),
+    }));
+    assert!(wait_until(Duration::from_secs(2), || {
+        mirror.output_activity().last_seq == 1
+    }));
+    assert!(mirror.shared.viewport_dirty.load(Ordering::Acquire));
+
+    // Becoming visible (`0 -> 1`) immediately syncs and clears `viewport_dirty`.
+    let view = mirror.view();
+    assert!(!mirror.shared.viewport_dirty.load(Ordering::Acquire));
+    assert_eq!(
+        mirror.viewport_snapshot().view().visible_lines()[0],
+        "HIDDEN_LINE"
+    );
+    drop(view);
+
+    // Dropping the mirror shuts down the actor thread and drops the subscription cleanly.
+    drop(mirror);
+    assert!(dropped.load(Ordering::SeqCst));
 }

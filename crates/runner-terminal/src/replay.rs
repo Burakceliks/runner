@@ -77,8 +77,14 @@ impl Terminal {
     /// Reconstruct a headless terminal from a local (`GhosttyBinary`) or
     /// companion (`Vt`) [`TerminalSnapshot`].
     pub fn from_snapshot(snapshot: &TerminalSnapshot) -> anyhow::Result<Self> {
+        if snapshot.unavailable {
+            anyhow::bail!("terminal snapshot unavailable");
+        }
         match snapshot.format {
             SnapshotFormat::GhosttyBinary => {
+                if snapshot.bytes.is_empty() {
+                    anyhow::bail!("empty ghostty binary snapshot");
+                }
                 Self::from_binary_snapshot(&snapshot.bytes, DEFAULT_SCROLLBACK_LINES)
             }
             SnapshotFormat::Vt => {
@@ -107,13 +113,14 @@ impl Terminal {
             SnapshotDecodeOptions {
                 max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
                 retain_continuation: true,
-                compress_history: false,
+                compress_history: true,
                 kitty_image_storage_limit: 0,
             },
             &config,
         )
         .map_err(|err| anyhow::anyhow!("decode ghostty snapshot: {err}"))?;
         let _ = term.set_theme_defaults(palette::RUNNER);
+        term.clamp_kitty_keyboard_flags();
         let render_state = RenderState::new()
             .map_err(|err| anyhow::anyhow!("create ghostty render state: {err}"))?;
         let render_hold_active = term.mode(vt::dec_mode(2026));
@@ -156,12 +163,31 @@ impl Terminal {
     /// Advance the terminal parser, tracking `DEC 2026` synchronized update
     /// state and buffering query replies.
     pub fn advance(&mut self, bytes: &[u8]) {
+        let _ = self.advance_inner(bytes, false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_tracking_scroll(&mut self, bytes: &[u8]) -> Option<usize> {
+        self.advance_inner(bytes, true)
+    }
+
+    fn advance_inner(&mut self, bytes: &[u8], track_scroll: bool) -> Option<usize> {
         if bytes.is_empty() {
-            return;
+            return Some(0);
         }
         self.invalidate_caches();
         let was_held = self.render_hold_active;
-        self.term.vt_write(bytes);
+        let moved = if track_scroll {
+            crate::terminal::find::ScrollTrack::write_and_track(
+                &mut self.term,
+                bytes,
+                |term, slice| term.vt_write(slice),
+            )
+        } else {
+            self.term.vt_write(bytes);
+            Some(0)
+        };
+        self.term.clamp_kitty_keyboard_flags();
         let drained = self.term.take_effects();
         let mut held_now = was_held;
         let mut effects = self.effects.borrow_mut();
@@ -192,6 +218,7 @@ impl Terminal {
         } else {
             self.held_sync_bytes = 0;
         }
+        moved
     }
 
     /// Whether a `DEC 2026` synchronized update is currently open.

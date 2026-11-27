@@ -136,8 +136,8 @@ pub(crate) fn serialize_vt_with_history(
     bytes
 }
 
-pub(crate) fn encode_binary(term: &vt::Terminal) -> Vec<u8> {
-    term.encode_snapshot().unwrap_or_default()
+pub(crate) fn encode_binary(term: &vt::Terminal) -> vt::Result<Vec<u8>> {
+    term.encode_snapshot()
 }
 
 /// Inspect complete terminal state from a live `vt::Terminal` by reading its
@@ -249,7 +249,7 @@ pub(crate) fn inspect_vt(term: &vt::Terminal) -> TerminalSnapshotState {
         inactive_saved_cursor: inactive_meta.saved_cursor,
         scroll_region,
         title: (!title.is_empty()).then_some(title),
-        title_stack: Vec::new(),
+        title_stack: term.title_stack(),
         tabs,
         keyboard_mode_stack: active_meta.kitty_stack,
         inactive_keyboard_mode_stack: inactive_meta.kitty_stack,
@@ -438,10 +438,10 @@ fn parse_screen_record(payload: &[u8]) -> Option<ParsedScreenMeta> {
     let (charsets, active_charset) = decode_charset_state(charset_raw);
     let kitty_index = usize::from(payload[41]).min(7);
     let kitty_raw = &payload[42..50];
-    let kitty_stack = if kitty_index == 0 && kitty_raw[0] == 0 {
+    let kitty_stack = if kitty_index == 0 && (kitty_raw[0] & 1) == 0 {
         Vec::new()
     } else {
-        kitty_raw[..=kitty_index].to_vec()
+        kitty_raw[..=kitty_index].iter().map(|b| b & 1).collect()
     };
     let saved_present = payload[52] != 0;
     let (saved_cursor, link_offset) = if saved_present && payload.len() >= 76 {
