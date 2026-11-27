@@ -308,11 +308,11 @@ jobs:
       - name: Cache libghostty-vt Zig deps
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/libghostty-vt-deps
+          path: /tmp/libghostty-vt-deps
           key: libghostty-vt-deps-${{ hashFiles('vendor/libghostty-vt.vendor.json') }}
       - name: Fetch libghostty-vt Zig deps
         run: |
-          deps_dir="${{ runner.temp }}/libghostty-vt-deps"
+          deps_dir="/tmp/libghostty-vt-deps"
           python3 script/fetch-libghostty-vt-deps.py --output "$deps_dir"
           chmod -R a+rX "$deps_dir"
           zig_bin="$(command -v zig)"
