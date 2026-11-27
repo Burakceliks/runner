@@ -236,9 +236,13 @@ pub fn encode_key(
     mode: crate::TerminalModeFlags,
 ) -> Option<Vec<u8>> {
     // Phase 1 implements Kitty keyboard disambiguate-only (bit 0).
-    // Keep unmodified arrows and F1-F4 on legacy SS3/DECCKM encoding even when
-    // DISAMBIGUATE_ESC_CODES is active.
+    // Keep unmodified arrows, F1-F4, and F13-F20 on legacy SS3/tilde encoding
+    // even when DISAMBIGUATE_ESC_CODES is active.
     let kitty_disambiguate = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
+    let legacy_f13_to_f20 = matches!(
+        key,
+        "f13" | "f14" | "f15" | "f16" | "f17" | "f18" | "f19" | "f20"
+    );
     let unmodified_legacy_special = !ctrl
         && !alt
         && !shift
@@ -246,11 +250,18 @@ pub fn encode_key(
             key,
             "up" | "down" | "left" | "right" | "f1" | "f2" | "f3" | "f4"
         );
-    let kitty_flags = if unmodified_legacy_special {
+    let kitty_flags = if unmodified_legacy_special || legacy_f13_to_f20 {
         0
     } else {
         mode.kitty_keyboard_bits() & 1
     };
+
+    // Preserve xterm CSI 1;<mod>R for modified F3 across all modes (matching
+    // Runner's pre-migration mapper rather than Kitty's CSI 13;<mod>~).
+    if key == "f3" && (ctrl || alt || shift) {
+        let mods = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+        return Some(format!("\x1b[1;{mods}R").into_bytes());
+    }
 
     if !kitty_disambiguate
         && cfg!(target_os = "macos")
@@ -326,11 +337,14 @@ pub fn encode_key(
         return None;
     }
 
-    // Legacy Ctrl C0 punctuation and Space chords (Shift ignored, optional ESC
-    // prefix for Alt).
+    // Legacy Ctrl C0 punctuation, Space, and Ctrl+I/M chords (Shift ignored,
+    // optional ESC prefix for Alt). Ghostty's legacy KeyEncoder suppresses
+    // Ctrl+I/M without modifyOtherKeys, whereas Runner preserves TAB/CR.
     if !kitty_disambiguate && ctrl && !is_functional_key(key) {
         let ctrl_byte = match key {
             "space" | "@" => Some(0x00u8),
+            "i" | "I" => Some(0x09u8),
+            "m" | "M" => Some(0x0du8),
             "." => Some(b'.'),
             "[" => Some(0x1bu8),
             "\\" => Some(0x1cu8),
@@ -425,7 +439,9 @@ pub fn encode_key(
         };
 
     let encoded = with_key_encoder(|enc| {
-        let _ = enc.set_cursor_key_application(mode.contains(TermMode::APP_CURSOR));
+        // Keep unmodified Home/End on CSI H/F even when DECCKM is active.
+        let app_cursor = mode.contains(TermMode::APP_CURSOR) && !matches!(key, "home" | "end");
+        let _ = enc.set_cursor_key_application(app_cursor);
         let _ = enc.set_keypad_key_application(false);
         let _ = enc.set_alt_esc_prefix(true);
         let _ = enc.set_kitty_flags(kitty_flags);
@@ -1368,7 +1384,38 @@ mod tests {
         assert_eq!(encode_key("^", true, false, false, Some("^"), legacy), None);
         assert_eq!(encode_key("_", true, false, false, Some("_"), legacy), None);
 
-        // Unmodified F1..F4 keep SS3 under Kitty bit 0.
+        // Legacy Ctrl+I / Ctrl+M keep TAB / CR (and ESC-prefixed with Alt).
+        for (key, byte) in [("i", 0x09u8), ("I", 0x09), ("m", 0x0d), ("M", 0x0d)] {
+            assert_eq!(
+                encode_key(key, true, false, false, Some(key), legacy),
+                Some(vec![byte])
+            );
+            assert_eq!(
+                encode_key(key, true, false, true, Some(key), legacy),
+                Some(vec![byte])
+            );
+            assert_eq!(
+                encode_key(key, true, true, false, Some(key), legacy),
+                Some(vec![0x1b, byte])
+            );
+            assert_eq!(
+                encode_key(key, true, true, true, Some(key), legacy),
+                Some(vec![0x1b, byte])
+            );
+        }
+
+        // Unmodified Home/End stay on CSI H/F even with APP_CURSOR enabled.
+        let app_cursor = TermMode::APP_CURSOR;
+        assert_eq!(
+            encode_key("home", false, false, false, None, app_cursor),
+            Some(b"\x1b[H".to_vec())
+        );
+        assert_eq!(
+            encode_key("end", false, false, false, None, app_cursor),
+            Some(b"\x1b[F".to_vec())
+        );
+
+        // Unmodified F1..F4 keep SS3; modified F3 keeps CSI 1;<mod>R; F13..F20 keep tilde codes.
         assert_eq!(
             encode_key("f1", false, false, false, None, legacy),
             Some(b"\x1bOP".to_vec())
@@ -1380,6 +1427,26 @@ mod tests {
         assert_eq!(
             encode_key("f1", true, false, false, None, kitty),
             Some(b"\x1b[1;5P".to_vec())
+        );
+        assert_eq!(
+            encode_key("f3", false, false, false, None, kitty),
+            Some(b"\x1bOR".to_vec())
+        );
+        assert_eq!(
+            encode_key("f3", true, false, false, None, legacy),
+            Some(b"\x1b[1;5R".to_vec())
+        );
+        assert_eq!(
+            encode_key("f3", true, false, false, None, kitty),
+            Some(b"\x1b[1;5R".to_vec())
+        );
+        assert_eq!(
+            encode_key("f13", false, false, false, None, kitty),
+            Some(b"\x1b[25~".to_vec())
+        );
+        assert_eq!(
+            encode_key("f20", true, false, false, None, kitty),
+            Some(b"\x1b[34;5~".to_vec())
         );
     }
 }

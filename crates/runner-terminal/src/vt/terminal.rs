@@ -248,6 +248,17 @@ pub(crate) struct Style {
     pub(crate) flags: u16,
 }
 
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            fg: StyleColor::None,
+            bg: StyleColor::None,
+            underline: StyleColor::None,
+            flags: 0,
+        }
+    }
+}
+
 impl Style {
     #[inline]
     pub(super) fn from_raw(raw: sys::GhosttyStyle) -> Self {
@@ -1616,10 +1627,37 @@ impl Terminal {
     /// Fast zero-allocation check whether any cell on the active screen carries
     /// non-whitespace, non-control visible text.
     pub(crate) fn active_has_visible_text(&self) -> bool {
+        self.active_visible_text_state().0
+    }
+
+    /// Fast zero-allocation scan of the active viewport returning
+    /// `(has_visible_text, trimmed_rows_hash)`. Used by hidden mirrors
+    /// (`viewers == 0`) to track first/last paint and visible text changes on
+    /// control-only chunks without invoking `RenderState::update` or allocating
+    /// a `ScreenData` cell buffer.
+    pub(crate) fn active_visible_text_state(&self) -> (bool, u64) {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        #[inline]
+        fn mix_u32(hash: &mut u64, value: u32) {
+            for b in value.to_le_bytes() {
+                *hash ^= u64::from(b);
+                *hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
+
         let cols = self.cols();
         let rows = self.rows();
+        let mut has_visible = false;
+        let mut hash = FNV_OFFSET;
+        mix_u32(&mut hash, u32::from(cols));
+        mix_u32(&mut hash, u32::from(rows));
+
         for y in 0..u32::from(rows) {
-            for x in 0..cols {
+            // Find the last non-blank column on this row so trailing spaces
+            // match `ScreenView::visible_lines()` trimming semantics.
+            let mut last_non_blank: Option<u16> = None;
+            for x in (0..cols).rev() {
                 let mut gref = sys::GhosttyGridRef::default();
                 if unsafe {
                     sys::ghostty_terminal_grid_ref(
@@ -1643,16 +1681,54 @@ impl Terminal {
                         (&raw mut cp).cast(),
                     );
                 }
-                if cp != 0 {
-                    if let Some(ch) = char::from_u32(cp) {
-                        if !ch.is_whitespace() && !ch.is_control() {
-                            return true;
+                if cp != 0 && cp != u32::from(b' ') {
+                    last_non_blank = Some(x);
+                    break;
+                }
+            }
+            if let Some(end_x) = last_non_blank {
+                for x in 0..=end_x {
+                    let mut gref = sys::GhosttyGridRef::default();
+                    if unsafe {
+                        sys::ghostty_terminal_grid_ref(
+                            self.raw,
+                            make_point(GridPointTag::Active, x, y),
+                            &mut gref,
+                        )
+                    } != sys::GHOSTTY_SUCCESS
+                    {
+                        mix_u32(&mut hash, 0);
+                        continue;
+                    }
+                    let mut cell: sys::GhosttyCell = 0;
+                    if unsafe { sys::ghostty_grid_ref_cell(&gref, &mut cell) }
+                        != sys::GHOSTTY_SUCCESS
+                    {
+                        mix_u32(&mut hash, 0);
+                        continue;
+                    }
+                    let mut cp: u32 = 0;
+                    unsafe {
+                        sys::ghostty_cell_get(
+                            cell,
+                            sys::GHOSTTY_CELL_DATA_CODEPOINT,
+                            (&raw mut cp).cast(),
+                        );
+                    }
+                    mix_u32(&mut hash, cp);
+                    if !has_visible && cp != 0 {
+                        if let Some(ch) = char::from_u32(cp) {
+                            if !ch.is_whitespace() && !ch.is_control() {
+                                has_visible = true;
+                            }
                         }
                     }
                 }
             }
+            // Row delimiter so adjacent rows cannot collide.
+            mix_u32(&mut hash, u32::MAX);
         }
-        false
+        (has_visible, hash)
     }
 
     pub(crate) fn viewport_active(&self) -> bool {
@@ -1759,21 +1835,196 @@ impl Terminal {
 
     /// Format VT bytes preserving both primary (with up to `history` scrollback
     /// rows and soft-wrap markers intact for resize reflow) and alternate
-    /// screens, modes, palette, tabs, cursor, styles, hyperlinks, title stack,
-    /// and Phase 1 bit-0-capped Kitty keyboard flags.
+    /// screens, saved and active cursors, full bit-0-capped Kitty keyboard
+    /// stacks on both screens, modes, palette, tabs, styles, hyperlinks, and
+    /// title stack.
     pub(crate) fn format_vt_with_history(&self, history: usize) -> Result<Vec<u8>> {
+        let blob = self.encode_snapshot()?;
+        let parsed = crate::snapshot::parse_snapshot_blob(&blob).ok_or(VtError::InvalidValue)?;
+        let primary_meta = parsed.screen(0).ok_or(VtError::InvalidValue)?;
+        let alt_meta = parsed.screen(1);
+        let origin_active = self.mode(dec_mode(6));
+        let scroll_top = parsed.scroll_top;
+        // Omit Ghostty's single-entry `EXTRA_KITTY_KEYBOARD` (`CSI = N;1u`) so
+        // we replay the full per-screen Kitty stack depth (capped to bit 0).
+        let extras_without_kitty =
+            sys::GHOSTTY_FORMATTER_EXTRAS_ALL & !sys::GHOSTTY_FORMATTER_EXTRA_KITTY_KEYBOARD;
+
         let mut out = if self.active_screen() == ActiveScreen::Alternate {
-            self.format_dual_screen_vt(history)?
+            self.format_dual_screen_vt(
+                &blob,
+                primary_meta,
+                alt_meta,
+                history,
+                scroll_top,
+                origin_active,
+                extras_without_kitty,
+            )?
         } else {
-            self.format_active_screen_vt(history, sys::GHOSTTY_FORMATTER_EXTRAS_ALL)?
+            let mut bytes = Vec::new();
+            if let Some(alt) = alt_meta {
+                if alt.saved_cursor_present || !alt.kitty_stack.is_empty() {
+                    bytes.extend_from_slice(b"\x1b[?1047h");
+                    if alt.saved_cursor_present {
+                        emit_saved_cursor_vt(&mut bytes, alt, 0, false);
+                    }
+                    emit_kitty_stack_vt(&mut bytes, &alt.kitty_stack);
+                    bytes.extend_from_slice(b"\x1b[?1047l");
+                }
+            }
+            let primary_vt = self.format_active_screen_vt(&blob, history, extras_without_kitty)?;
+            bytes.extend_from_slice(&primary_vt);
+            if primary_meta.saved_cursor_present {
+                emit_saved_cursor_vt(&mut bytes, primary_meta, scroll_top, origin_active);
+                let pending_cell = self.format_pending_wrap_cell(primary_meta);
+                emit_active_cursor_vt(
+                    &mut bytes,
+                    primary_meta,
+                    scroll_top,
+                    origin_active,
+                    pending_cell.as_ref().map(|(x, b)| (*x, b.as_slice())),
+                );
+            }
+            emit_kitty_stack_vt(&mut bytes, &primary_meta.kitty_stack);
+            bytes
         };
         append_title_state_vt(&mut out, &self.title_stack(), &self.title());
-        Ok(clamp_vt_kitty_keyboard_flags(out))
+        Ok(out)
     }
 
-    fn format_dual_screen_vt(&self, history: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        if let Ok(blob) = self.encode_snapshot() {
+    #[allow(clippy::too_many_arguments)]
+    fn format_dual_screen_vt(
+        &self,
+        blob: &[u8],
+        primary_meta: &crate::snapshot::ParsedScreenMeta,
+        alt_meta: Option<&crate::snapshot::ParsedScreenMeta>,
+        history: usize,
+        scroll_top: u16,
+        origin_active: bool,
+        extras_without_kitty: sys::GhosttyFormatterExtras,
+    ) -> Result<Vec<u8>> {
+        let decode_cfg = TerminalConfig {
+            cols: self.cols(),
+            rows: self.rows(),
+            scrollback_lines: usize::MAX,
+            continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
+            kitty_image_storage_limit: 0,
+            enable_host_callbacks: false,
+            enable_title_events: false,
+            enable_render_hold: false,
+            ..TerminalConfig::default()
+        };
+        let mut primary = Terminal::decode_snapshot(
+            blob,
+            SnapshotDecodeOptions {
+                max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
+                retain_continuation: false,
+                compress_history: false,
+                kitty_image_storage_limit: 0,
+            },
+            &decode_cfg,
+        )?;
+        // Switch clone to primary solely to format primary's grid cells with
+        // soft wraps intact; cursor/saved_cursor come directly from `primary_meta`
+        // because `1047l` copies the alternate cursor onto primary.
+        primary.vt_write(b"\x1b[?1047l");
+        let _ = primary.take_effects();
+        let _ = primary.set_mode(dec_mode(7), true);
+
+        let mut out =
+            primary.format_active_screen_vt_inner(history, sys::GHOSTTY_FORMATTER_EXTRAS_NONE)?;
+        if primary_meta.saved_cursor_present {
+            emit_saved_cursor_vt(&mut out, primary_meta, 0, false);
+        }
+        let primary_pending = primary.format_pending_wrap_cell(primary_meta);
+        emit_active_cursor_vt(
+            &mut out,
+            primary_meta,
+            0,
+            false,
+            primary_pending.as_ref().map(|(x, b)| (*x, b.as_slice())),
+        );
+        emit_kitty_stack_vt(&mut out, &primary_meta.kitty_stack);
+
+        // Switch to the alternate screen explicitly before `alt_vt` runs
+        // `EXTRA_MODES`, so modes like DECOM (`?6h`) cannot home primary's
+        // cursor before `1049h` saves it.
+        if self.mode(dec_mode(1049)) {
+            out.extend_from_slice(b"\x1b[?1049h");
+        } else if self.mode(dec_mode(1047)) {
+            out.extend_from_slice(b"\x1b[?1047h");
+        } else {
+            out.extend_from_slice(b"\x1b[?47h");
+        }
+
+        let alt_vt = self.format_active_screen_vt(blob, usize::MAX, extras_without_kitty)?;
+        out.extend_from_slice(&alt_vt);
+        if let Some(alt) = alt_meta {
+            if alt.saved_cursor_present {
+                emit_saved_cursor_vt(&mut out, alt, scroll_top, origin_active);
+                let alt_pending = self.format_pending_wrap_cell(alt);
+                emit_active_cursor_vt(
+                    &mut out,
+                    alt,
+                    scroll_top,
+                    origin_active,
+                    alt_pending.as_ref().map(|(x, b)| (*x, b.as_slice())),
+                );
+            }
+            emit_kitty_stack_vt(&mut out, &alt.kitty_stack);
+        }
+        Ok(out)
+    }
+
+    fn format_pending_wrap_cell(
+        &self,
+        meta: &crate::snapshot::ParsedScreenMeta,
+    ) -> Option<(u16, Vec<u8>)> {
+        if !meta.cursor.input_needs_wrap {
+            return None;
+        }
+        let cols = self.cols();
+        let rows = self.rows();
+        let x = u16::try_from(meta.cursor.point.column.0).ok()?;
+        let y = u32::try_from(meta.cursor.point.line.0).ok()?;
+        if x >= cols || y >= u32::from(rows) {
+            return None;
+        }
+        let gref = self.grid_ref(GridPointTag::Active, x, y)?;
+        let cell = gref.cell().ok()?;
+        if cell.wide != CellWide::SpacerTail && !cell.has_text {
+            return None;
+        }
+        let start_x = if cell.wide == CellWide::SpacerTail {
+            x.saturating_sub(1)
+        } else {
+            x
+        };
+        let start_ref = self.grid_ref(GridPointTag::Active, start_x, y)?;
+        let end_ref = self.grid_ref(GridPointTag::Active, x, y)?;
+        let sel = Selection::new(start_ref, end_ref, false).ok()?;
+        let opts = FormatOptions {
+            kind: FormatKind::Vt,
+            unwrap: false,
+            trim: false,
+            extras: sys::GHOSTTY_FORMATTER_EXTRAS_NONE,
+        };
+        self.format_selection(opts, &sel)
+            .ok()
+            .map(|bytes| (start_x, bytes))
+    }
+
+    fn format_active_screen_vt(
+        &self,
+        blob: &[u8],
+        history: usize,
+        extras: sys::GhosttyFormatterExtras,
+    ) -> Result<Vec<u8>> {
+        // When DECAWM (mode 7) is disabled, formatting unwrapped lines with
+        // `EXTRA_MODES` emits `CSI ? 7 l` before the grid cells, preventing
+        // soft-wrapped rows from wrapping during replay. Format on a clone with
+        // DECAWM enabled and restore `CSI ? 7 l` at the end.
+        if (extras & sys::GHOSTTY_FORMATTER_EXTRA_MODES) != 0 && !self.mode(dec_mode(7)) {
             let decode_cfg = TerminalConfig {
                 cols: self.cols(),
                 rows: self.rows(),
@@ -1785,8 +2036,8 @@ impl Terminal {
                 enable_render_hold: false,
                 ..TerminalConfig::default()
             };
-            if let Ok(mut primary) = Terminal::decode_snapshot(
-                &blob,
+            let mut clone = Terminal::decode_snapshot(
+                blob,
                 SnapshotDecodeOptions {
                     max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
                     retain_continuation: false,
@@ -1794,67 +2045,11 @@ impl Terminal {
                     kitty_image_storage_limit: 0,
                 },
                 &decode_cfg,
-            ) {
-                // Mode 1047 switches back to the primary screen without
-                // overwriting primary's saved cursor or grid cells.
-                primary.vt_write(b"\x1b[?1047l");
-                let _ = primary.take_effects();
-                let _ = primary.set_mode(dec_mode(7), true);
-                primary.clamp_kitty_keyboard_flags();
-                let screen_extras = sys::GHOSTTY_FORMATTER_EXTRA_CURSOR
-                    | sys::GHOSTTY_FORMATTER_EXTRA_STYLE
-                    | sys::GHOSTTY_FORMATTER_EXTRA_HYPERLINK
-                    | sys::GHOSTTY_FORMATTER_EXTRA_PROTECTION
-                    | sys::GHOSTTY_FORMATTER_EXTRA_KITTY_KEYBOARD
-                    | sys::GHOSTTY_FORMATTER_EXTRA_CHARSETS;
-                if let Ok(primary_vt) = primary.format_active_screen_vt(history, screen_extras) {
-                    out.extend_from_slice(&primary_vt);
-                }
-            }
-        }
-        let alt_vt = self.format_active_screen_vt(usize::MAX, sys::GHOSTTY_FORMATTER_EXTRAS_ALL)?;
-        out.extend_from_slice(&alt_vt);
-        Ok(out)
-    }
-
-    fn format_active_screen_vt(
-        &self,
-        history: usize,
-        extras: sys::GhosttyFormatterExtras,
-    ) -> Result<Vec<u8>> {
-        // When DECAWM (mode 7) is disabled, formatting unwrapped lines with
-        // `EXTRA_MODES` emits `CSI ? 7 l` before the grid cells, preventing
-        // soft-wrapped rows from wrapping during replay. Format on a clone with
-        // DECAWM enabled and restore `CSI ? 7 l` at the end.
-        if (extras & sys::GHOSTTY_FORMATTER_EXTRA_MODES) != 0 && !self.mode(dec_mode(7)) {
-            if let Ok(blob) = self.encode_snapshot() {
-                let decode_cfg = TerminalConfig {
-                    cols: self.cols(),
-                    rows: self.rows(),
-                    scrollback_lines: usize::MAX,
-                    continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
-                    kitty_image_storage_limit: 0,
-                    enable_host_callbacks: false,
-                    enable_title_events: false,
-                    enable_render_hold: false,
-                    ..TerminalConfig::default()
-                };
-                if let Ok(mut clone) = Terminal::decode_snapshot(
-                    &blob,
-                    SnapshotDecodeOptions {
-                        max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
-                        retain_continuation: false,
-                        compress_history: false,
-                        kitty_image_storage_limit: 0,
-                    },
-                    &decode_cfg,
-                ) {
-                    let _ = clone.set_mode(dec_mode(7), true);
-                    let mut bytes = clone.format_active_screen_vt_inner(history, extras)?;
-                    bytes.extend_from_slice(b"\x1b[?7l");
-                    return Ok(bytes);
-                }
-            }
+            )?;
+            let _ = clone.set_mode(dec_mode(7), true);
+            let mut bytes = clone.format_active_screen_vt_inner(history, extras)?;
+            bytes.extend_from_slice(b"\x1b[?7l");
+            return Ok(bytes);
         }
         self.format_active_screen_vt_inner(history, extras)
     }
@@ -2638,41 +2833,184 @@ fn append_title_state_vt(out: &mut Vec<u8>, stack: &[Option<String>], current: &
     out.extend_from_slice(b"\x1b\\");
 }
 
-/// Cap any Kitty keyboard `CSI = <flags>;1u` sequence emitted by Ghostty's
-/// `Formatter` to bit 0 (`DISAMBIGUATE_ESC_CODES`) for Phase 1.
-fn clamp_vt_kitty_keyboard_flags(bytes: Vec<u8>) -> Vec<u8> {
-    if !bytes.windows(3).any(|w| w == b"\x1b[=") {
-        return bytes;
+fn emit_kitty_stack_vt(out: &mut Vec<u8>, stack: &[u8]) {
+    if stack.is_empty() {
+        return;
     }
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"\x1b[=") {
-            let mut j = i + 3;
-            let digits_start = j;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > digits_start && bytes[j..].starts_with(b";1u") {
-                if let Ok(flags) = std::str::from_utf8(&bytes[digits_start..j])
-                    .unwrap_or("")
-                    .parse::<u16>()
-                {
-                    let clamped = flags & 1;
-                    out.extend_from_slice(if clamped == 1 {
-                        b"\x1b[=1;1u"
-                    } else {
-                        b"\x1b[=0;1u"
-                    });
-                    i = j + 3;
-                    continue;
-                }
-            }
+    if stack.len() >= 8 {
+        let bottom = stack[0] & 1;
+        let _ = std::io::Write::write_fmt(out, format_args!("\x1b[={bottom};1u"));
+        for &entry in &stack[1..8] {
+            let flags = entry & 1;
+            let _ = std::io::Write::write_fmt(out, format_args!("\x1b[>{flags}u"));
         }
-        out.push(bytes[i]);
-        i += 1;
+    } else {
+        for &entry in stack {
+            let flags = entry & 1;
+            let _ = std::io::Write::write_fmt(out, format_args!("\x1b[>{flags}u"));
+        }
     }
-    out
+}
+
+fn emit_sgr_vt(out: &mut Vec<u8>, style: &Style) {
+    use std::io::Write as _;
+    out.extend_from_slice(b"\x1b[0");
+    if style.flags & super::STYLE_FLAG_BOLD != 0 {
+        out.extend_from_slice(b";1");
+    }
+    if style.flags & super::STYLE_FLAG_FAINT != 0 {
+        out.extend_from_slice(b";2");
+    }
+    if style.flags & super::STYLE_FLAG_ITALIC != 0 {
+        out.extend_from_slice(b";3");
+    }
+    match super::style_underline(style.flags) {
+        super::UnderlineStyle::None => {}
+        super::UnderlineStyle::Single => out.extend_from_slice(b";4"),
+        super::UnderlineStyle::Double => out.extend_from_slice(b";4:2"),
+        super::UnderlineStyle::Curly => out.extend_from_slice(b";4:3"),
+        super::UnderlineStyle::Dotted => out.extend_from_slice(b";4:4"),
+        super::UnderlineStyle::Dashed => out.extend_from_slice(b";4:5"),
+    }
+    if style.flags & super::STYLE_FLAG_BLINK != 0 {
+        out.extend_from_slice(b";5");
+    }
+    if style.flags & super::STYLE_FLAG_INVERSE != 0 {
+        out.extend_from_slice(b";7");
+    }
+    if style.flags & super::STYLE_FLAG_INVISIBLE != 0 {
+        out.extend_from_slice(b";8");
+    }
+    if style.flags & super::STYLE_FLAG_STRIKETHROUGH != 0 {
+        out.extend_from_slice(b";9");
+    }
+    match style.fg {
+        StyleColor::None => {}
+        StyleColor::Palette(idx) => {
+            let _ = write!(out, ";38;5;{idx}");
+        }
+        StyleColor::Rgb(rgb) => {
+            let _ = write!(out, ";38;2;{};{};{}", rgb.r, rgb.g, rgb.b);
+        }
+    }
+    match style.bg {
+        StyleColor::None => {}
+        StyleColor::Palette(idx) => {
+            let _ = write!(out, ";48;5;{idx}");
+        }
+        StyleColor::Rgb(rgb) => {
+            let _ = write!(out, ";48;2;{};{};{}", rgb.r, rgb.g, rgb.b);
+        }
+    }
+    match style.underline {
+        StyleColor::None => {}
+        StyleColor::Palette(idx) => {
+            let _ = write!(out, ";58;5;{idx}");
+        }
+        StyleColor::Rgb(rgb) => {
+            let _ = write!(out, ";58;2;{};{};{}", rgb.r, rgb.g, rgb.b);
+        }
+    }
+    out.push(b'm');
+}
+
+fn emit_charsets_vt(
+    out: &mut Vec<u8>,
+    charsets: &[crate::snapshot::SnapshotStandardCharset; 4],
+    active: crate::snapshot::SnapshotCharsetIndex,
+) {
+    use crate::snapshot::{SnapshotCharsetIndex as Idx, SnapshotStandardCharset as Cs};
+    for (slot, cs) in (*b"()*+").into_iter().zip(charsets.iter()) {
+        let code = match cs {
+            Cs::Ascii => b'B',
+            Cs::SpecialCharacterAndLineDrawing => b'0',
+        };
+        out.extend_from_slice(&[0x1b, slot, code]);
+    }
+    match active {
+        Idx::G0 => out.push(0x0f),
+        Idx::G1 => out.push(0x0e),
+        Idx::G2 => out.extend_from_slice(b"\x1bn"),
+        Idx::G3 => out.extend_from_slice(b"\x1bo"),
+    }
+}
+
+fn emit_saved_cursor_vt(
+    out: &mut Vec<u8>,
+    meta: &crate::snapshot::ParsedScreenMeta,
+    scroll_top: u16,
+    origin_active: bool,
+) {
+    use std::io::Write as _;
+    let sc_origin = meta.saved_cursor_origin;
+    if sc_origin != origin_active {
+        out.extend_from_slice(if sc_origin { b"\x1b[?6h" } else { b"\x1b[?6l" });
+    }
+    emit_sgr_vt(out, &meta.saved_cursor_style_vt);
+    emit_charsets_vt(
+        out,
+        &meta.saved_cursor.charsets,
+        meta.saved_cursor_active_charset,
+    );
+    out.extend_from_slice(if meta.saved_cursor_protected {
+        b"\x1b[1\"q"
+    } else {
+        b"\x1b[0\"q"
+    });
+    let y = meta.saved_cursor.point.line.0.max(0) as u16;
+    let x = meta.saved_cursor.point.column.0 as u16;
+    let rel_y = if sc_origin {
+        y.saturating_sub(scroll_top)
+    } else {
+        y
+    };
+    let _ = write!(out, "\x1b[{};{}H\x1b7", rel_y + 1, x + 1);
+    if sc_origin != origin_active {
+        out.extend_from_slice(if origin_active {
+            b"\x1b[?6h"
+        } else {
+            b"\x1b[?6l"
+        });
+    }
+}
+
+fn emit_active_cursor_vt(
+    out: &mut Vec<u8>,
+    meta: &crate::snapshot::ParsedScreenMeta,
+    scroll_top: u16,
+    origin_active: bool,
+    pending_wrap_cell: Option<(u16, &[u8])>,
+) {
+    use std::io::Write as _;
+    let y = meta.cursor.point.line.0.max(0) as u16;
+    let x = meta.cursor.point.column.0 as u16;
+    let rel_y = if origin_active {
+        y.saturating_sub(scroll_top)
+    } else {
+        y
+    };
+    if let Some((start_x, cell_vt)) = pending_wrap_cell {
+        let _ = write!(out, "\x1b[{};{}H", rel_y + 1, start_x + 1);
+        out.extend_from_slice(cell_vt);
+    } else {
+        let _ = write!(out, "\x1b[{};{}H", rel_y + 1, x + 1);
+    }
+    emit_sgr_vt(out, &meta.cursor_style_vt);
+    if let Some(link) = meta.cursor.template.hyperlink.as_ref() {
+        if link.id().is_empty() {
+            let _ = write!(out, "\x1b]8;;{}\x1b\\", link.uri());
+        } else {
+            let _ = write!(out, "\x1b]8;id={};{}\x1b\\", link.id(), link.uri());
+        }
+    } else {
+        out.extend_from_slice(b"\x1b]8;;\x1b\\");
+    }
+    out.extend_from_slice(if meta.cursor_protected {
+        b"\x1b[1\"q"
+    } else {
+        b"\x1b[0\"q"
+    });
+    emit_charsets_vt(out, &meta.cursor.charsets, meta.active_charset);
 }
 
 unsafe extern "C" fn on_title_changed(terminal: sys::GhosttyTerminal, userdata: *mut c_void) {

@@ -118,27 +118,36 @@ pub(super) struct FrameQueue {
 }
 impl FrameQueue {
     fn push(&self, frame: TerminalFrame) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return false;
-        }
-        if let Some(sink) = state.sink.as_ref() {
-            if !sink(Some(frame)) {
+        let sink = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return false;
+            }
+            if let Some(sink) = state.sink.clone() {
+                Some(sink)
+            } else {
+                if state.frames.len() == FRAME_CAPACITY {
+                    state.frames.clear();
+                    state.frames.push_back(TerminalFrame::Resync);
+                    state.closed = true;
+                } else {
+                    state.frames.push_back(frame);
+                }
+                self.ready.notify_one();
+                return !state.closed;
+            }
+        };
+        if let Some(sink) = sink {
+            let resync = matches!(frame, TerminalFrame::Resync);
+            if !sink(Some(frame)) || resync {
+                let mut state = self.state.lock().unwrap();
                 state.closed = true;
                 state.sink = None;
                 return false;
             }
             return true;
         }
-        if state.frames.len() == FRAME_CAPACITY {
-            state.frames.clear();
-            state.frames.push_back(TerminalFrame::Resync);
-            state.closed = true;
-        } else {
-            state.frames.push_back(frame);
-        }
-        self.ready.notify_one();
-        !state.closed
+        false
     }
     #[cfg(test)]
     pub(super) fn drain(&self) -> Vec<TerminalFrame> {

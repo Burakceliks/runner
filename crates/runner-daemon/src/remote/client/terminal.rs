@@ -25,30 +25,43 @@ struct Queue {
 }
 impl Queue {
     fn push(&self, frame: TerminalFrame) {
-        let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return;
-        }
-        if let Some(sink) = state.sink.as_ref() {
+        let sink = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return;
+            }
+            if let Some(sink) = state.sink.clone() {
+                Some(sink)
+            } else {
+                let size = frame_size(&frame);
+                if state.bytes + size > c::MAX_MESSAGE_SIZE
+                    || matches!(frame, TerminalFrame::Resync)
+                {
+                    state.frames.clear();
+                    state.bytes = 0;
+                    state.frames.push_back(TerminalFrame::Resync);
+                    state.closed = true;
+                } else {
+                    state.bytes += size;
+                    state.frames.push_back(frame);
+                }
+                self.ready.notify_all();
+                return;
+            }
+        };
+        if let Some(sink) = sink {
+            let frame = if frame_size(&frame) > c::MAX_MESSAGE_SIZE {
+                TerminalFrame::Resync
+            } else {
+                frame
+            };
             let resync = matches!(frame, TerminalFrame::Resync);
-            let ok = sink(Some(frame));
-            if resync || !ok {
+            if !sink(Some(frame)) || resync {
+                let mut state = self.state.lock().unwrap();
                 state.closed = true;
                 state.sink = None;
             }
-            return;
         }
-        let size = frame_size(&frame);
-        if state.bytes + size > c::MAX_MESSAGE_SIZE || matches!(frame, TerminalFrame::Resync) {
-            state.frames.clear();
-            state.bytes = 0;
-            state.frames.push_back(TerminalFrame::Resync);
-            state.closed = true;
-        } else {
-            state.bytes += size;
-            state.frames.push_back(frame);
-        }
-        self.ready.notify_all();
     }
     fn close(&self) {
         let sink = {

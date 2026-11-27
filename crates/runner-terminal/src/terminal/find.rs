@@ -534,24 +534,7 @@ impl ScrollTrack {
             0
         };
         let has_scrollback = !was_alt && !term.scrollback_disabled() && max_lines > 0;
-        let chunk_limit = if has_scrollback {
-            (max_lines / 2).max(rows.saturating_sub(1)).max(1)
-        } else {
-            let safe = rows.saturating_sub(1).max(1);
-            if bytes.len() <= safe {
-                bytes.len()
-            } else {
-                let line_feeds = bytes
-                    .iter()
-                    .filter(|&&b| matches!(b, b'\n' | 0x0b | 0x0c))
-                    .count();
-                if line_feeds < rows && bytes.len() < cols.saturating_mul(rows) {
-                    bytes.len()
-                } else {
-                    safe
-                }
-            }
-        };
+        let scrollback_chunk_limit = (max_lines / 2).max(rows.saturating_sub(1)).max(1);
 
         let mut top = term.track_grid_ref(GridPointTag::Active, 0, 0).ok();
         let mut bottom = (rows > 1)
@@ -564,7 +547,11 @@ impl ScrollTrack {
         let mut total_moved = 0usize;
         let mut remaining = bytes;
         while !remaining.is_empty() {
-            let split = remaining.len().min(chunk_limit);
+            let split = if has_scrollback {
+                remaining.len().min(scrollback_chunk_limit)
+            } else {
+                next_no_scrollback_chunk_len(remaining, cols, rows, !term.vt_ground())
+            };
             let (chunk, rest) = remaining.split_at(split);
             remaining = rest;
             feed(term, chunk);
@@ -592,6 +579,88 @@ impl ScrollTrack {
         }
         Some(total_moved)
     }
+}
+
+/// Split a `no_scrollback` slice (alternate screen or `scrollback == 0`) so
+/// each chunk can scroll the screen at most `rows - 1` times. That keeps the
+/// bottom-row tracked pin strictly above the clamped top boundary for `\n`,
+/// `VT`, `FF`, `ESC D` (IND), `ESC E` (NEL), C1 `0x84`/`0x85`, `CSI S`, and
+/// auto-wrapping text while leaving ordinary cursor/SGR frames in one write.
+fn next_no_scrollback_chunk_len(bytes: &[u8], cols: usize, rows: usize, in_escape: bool) -> usize {
+    let budget = rows.saturating_sub(1).max(1);
+    let mut scrolls = 0usize;
+    let mut wrap_bytes = 0usize;
+    let mut i = 0usize;
+    if in_escape && matches!(bytes.first(), Some(b'D' | b'E' | b'S')) {
+        scrolls += 1;
+        i = 1;
+        if scrolls >= budget {
+            return i;
+        }
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\n' | 0x0b | 0x0c | 0x84 | 0x85 => {
+                scrolls += 1;
+                i += 1;
+            }
+            0x1b => {
+                if let Some(&next) = bytes.get(i + 1) {
+                    if matches!(next, b'D' | b'E') {
+                        scrolls += 1;
+                        i += 2;
+                    } else if next == b'[' {
+                        let mut j = i + 2;
+                        while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                            j += 1;
+                        }
+                        if j < bytes.len() {
+                            if bytes[j] == b'S' {
+                                scrolls += 1;
+                            }
+                            i = j + 1;
+                        } else {
+                            i = bytes.len();
+                        }
+                    } else {
+                        i += 2;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            0x9b => {
+                let mut j = i + 1;
+                while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() {
+                    if bytes[j] == b'S' {
+                        scrolls += 1;
+                    }
+                    i = j + 1;
+                } else {
+                    i = bytes.len();
+                }
+            }
+            0x20..=0x7e | 0x80..=0xff => {
+                wrap_bytes += 1;
+                if wrap_bytes >= cols {
+                    wrap_bytes -= cols;
+                    scrolls += 1;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+        if scrolls >= budget {
+            return i;
+        }
+    }
+    bytes.len()
 }
 
 fn measure_scroll_delta(

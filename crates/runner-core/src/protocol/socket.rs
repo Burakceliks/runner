@@ -187,26 +187,34 @@ struct Frames {
 }
 impl Frames {
     fn push(&self, frame: TerminalFrame) {
-        let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return;
-        }
-        if let Some(sink) = state.sink.as_ref() {
-            if !sink(Some(frame)) {
+        let sink = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return;
+            }
+            if let Some(sink) = state.sink.clone() {
+                Some(sink)
+            } else {
+                if state.frames.len() == TERMINAL_QUEUE_CAPACITY {
+                    state.frames.clear();
+                    state.output.clear();
+                    state.frames.push_back(TerminalFrame::Resync);
+                    state.closed = true;
+                } else {
+                    state.frames.push_back(frame);
+                }
+                self.ready.notify_all();
+                return;
+            }
+        };
+        if let Some(sink) = sink {
+            let resync = matches!(frame, TerminalFrame::Resync);
+            if !sink(Some(frame)) || resync {
+                let mut state = self.state.lock().unwrap();
                 state.closed = true;
                 state.sink = None;
             }
-            return;
         }
-        if state.frames.len() == TERMINAL_QUEUE_CAPACITY {
-            state.frames.clear();
-            state.output.clear();
-            state.frames.push_back(TerminalFrame::Resync);
-            state.closed = true;
-        } else {
-            state.frames.push_back(frame);
-        }
-        self.ready.notify_all();
     }
     fn close(&self) {
         let sink = {

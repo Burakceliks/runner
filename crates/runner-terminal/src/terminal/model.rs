@@ -504,7 +504,7 @@ impl TerminalModel {
                         visible_scanner: VisibleTextScanner::default(),
                         last_visible_lines: vec![String::new(); usize::from(rows.max(1))],
                         default_cursor_hidden: false,
-                        resync_on_ground: false,
+                        resync_pending_available: false,
                     })
                 })();
                 let mut actor = match init_result {
@@ -884,7 +884,7 @@ struct ModelActor {
     visible_scanner: VisibleTextScanner,
     last_visible_lines: Vec<String>,
     default_cursor_hidden: bool,
-    resync_on_ground: bool,
+    resync_pending_available: bool,
 }
 
 impl ModelActor {
@@ -895,8 +895,12 @@ impl ModelActor {
             }
             let cmd = match self.render_hold_deadline {
                 Some(deadline) => {
-                    let wait = deadline.saturating_duration_since(Instant::now());
-                    match rx.recv_timeout(wait) {
+                    let now = Instant::now();
+                    if deadline <= now {
+                        self.flush_sync_timeout();
+                        continue;
+                    }
+                    match rx.recv_timeout(deadline - now) {
                         Ok(cmd) => cmd,
                         Err(RecvTimeoutError::Timeout) => {
                             self.flush_sync_timeout();
@@ -1052,10 +1056,12 @@ impl ModelActor {
         }
         if self.term.vt_ground() {
             self.program_status.note_vt_ground();
-            if self.resync_on_ground {
-                self.resync_on_ground = false;
-                self.shared.resync_needed.store(true, Ordering::Release);
-            }
+        }
+        if self.resync_pending_available
+            && (self.term.vt_ground() || self.term.continuation().is_ok())
+        {
+            self.resync_pending_available = false;
+            self.shared.resync_needed.store(true, Ordering::Release);
         }
     }
 
@@ -1205,9 +1211,7 @@ impl ModelActor {
                             "terminal {}: binary snapshot unavailable at seq {seq}: {err}",
                             self.session_id
                         );
-                        if !self.term.vt_ground() {
-                            self.resync_on_ground = true;
-                        }
+                        self.resync_pending_available = true;
                         (Vec::new(), true)
                     }
                 };
@@ -1237,32 +1241,37 @@ impl ModelActor {
                 history,
                 reply,
             } => {
-                let (bytes, unfinished_len, preceding_char, unavailable) = match self
-                    .term
-                    .continuation()
-                {
-                    Ok(continuation) => {
-                        let bytes = crate::snapshot::serialize_vt_with_history(
-                            &self.term,
-                            &continuation,
-                            history,
-                        );
-                        let preceding_char = self.term.previous_char();
-                        (bytes, continuation.len(), preceding_char, false)
-                    }
-                    Err(err) if !self.term.vt_ground() => {
+                let continuation = match self.term.continuation() {
+                    Ok(bytes) => Ok(bytes),
+                    Err(_) if self.term.vt_ground() => Ok(Vec::new()),
+                    Err(err) => Err(err),
+                };
+                let (bytes, unfinished_len, preceding_char, unavailable) = match continuation {
+                    Ok(continuation) => match crate::snapshot::try_serialize_vt_with_history(
+                        &self.term,
+                        &continuation,
+                        history,
+                    ) {
+                        Ok(bytes) => {
+                            let preceding_char = self.term.previous_char();
+                            (bytes, continuation.len(), preceding_char, false)
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "terminal {}: VT snapshot format unavailable at seq {seq}: {err}",
+                                self.session_id
+                            );
+                            self.resync_pending_available = true;
+                            (Vec::new(), 0, None, true)
+                        }
+                    },
+                    Err(err) => {
                         log::warn!(
                             "terminal {}: VT snapshot continuation unavailable at seq {seq}: {err}",
                             self.session_id
                         );
-                        self.resync_on_ground = true;
+                        self.resync_pending_available = true;
                         (Vec::new(), 0, None, true)
-                    }
-                    Err(_) => {
-                        let bytes =
-                            crate::snapshot::serialize_vt_with_history(&self.term, &[], history);
-                        let preceding_char = self.term.previous_char();
-                        (bytes, 0, preceding_char, false)
                     }
                 };
                 let snapshot = TerminalSnapshot {

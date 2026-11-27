@@ -126,14 +126,22 @@ pub fn serialize_with_history(
     serialize_vt_with_history(term.vt(), unfinished, history)
 }
 
+pub(crate) fn try_serialize_vt_with_history(
+    term: &vt::Terminal,
+    unfinished: &[u8],
+    history: usize,
+) -> vt::Result<Vec<u8>> {
+    let mut bytes = term.format_vt_with_history(history)?;
+    bytes.extend_from_slice(unfinished);
+    Ok(bytes)
+}
+
 pub(crate) fn serialize_vt_with_history(
     term: &vt::Terminal,
     unfinished: &[u8],
     history: usize,
 ) -> Vec<u8> {
-    let mut bytes = term.format_vt_with_history(history).unwrap_or_default();
-    bytes.extend_from_slice(unfinished);
-    bytes
+    try_serialize_vt_with_history(term, unfinished, history).unwrap_or_default()
 }
 
 pub(crate) fn encode_binary(term: &vt::Terminal) -> vt::Result<Vec<u8>> {
@@ -323,13 +331,20 @@ fn crc32c_record(header_prefix: &[u8], payload: &[u8]) -> u32 {
 }
 
 #[derive(Clone)]
-struct ParsedScreenMeta {
-    screen_key: u16,
-    cursor: CursorSnapshot,
-    saved_cursor: CursorSnapshot,
-    visual_style: CursorShape,
-    active_charset: SnapshotCharsetIndex,
-    kitty_stack: Vec<u8>,
+pub(crate) struct ParsedScreenMeta {
+    pub(crate) screen_key: u16,
+    pub(crate) cursor: CursorSnapshot,
+    pub(crate) cursor_protected: bool,
+    pub(crate) cursor_style_vt: vt::Style,
+    pub(crate) saved_cursor: CursorSnapshot,
+    pub(crate) saved_cursor_present: bool,
+    pub(crate) saved_cursor_origin: bool,
+    pub(crate) saved_cursor_protected: bool,
+    pub(crate) saved_cursor_active_charset: SnapshotCharsetIndex,
+    pub(crate) saved_cursor_style_vt: vt::Style,
+    pub(crate) visual_style: CursorShape,
+    pub(crate) active_charset: SnapshotCharsetIndex,
+    pub(crate) kitty_stack: Vec<u8>,
 }
 
 impl Default for ParsedScreenMeta {
@@ -337,7 +352,14 @@ impl Default for ParsedScreenMeta {
         Self {
             screen_key: 0,
             cursor: CursorSnapshot::default(),
+            cursor_protected: false,
+            cursor_style_vt: vt::Style::default(),
             saved_cursor: CursorSnapshot::default(),
+            saved_cursor_present: false,
+            saved_cursor_origin: false,
+            saved_cursor_protected: false,
+            saved_cursor_active_charset: SnapshotCharsetIndex::G0,
+            saved_cursor_style_vt: vt::Style::default(),
             visual_style: CursorShape::Block,
             active_charset: SnapshotCharsetIndex::G0,
             kitty_stack: Vec::new(),
@@ -345,21 +367,21 @@ impl Default for ParsedScreenMeta {
     }
 }
 
-struct ParsedSnapshot {
-    scroll_top: u16,
-    scroll_bottom: u16,
-    cursor_is_default: bool,
-    tabs: Vec<bool>,
-    screens: Vec<ParsedScreenMeta>,
+pub(crate) struct ParsedSnapshot {
+    pub(crate) scroll_top: u16,
+    pub(crate) scroll_bottom: u16,
+    pub(crate) cursor_is_default: bool,
+    pub(crate) tabs: Vec<bool>,
+    pub(crate) screens: Vec<ParsedScreenMeta>,
 }
 
 impl ParsedSnapshot {
-    fn screen(&self, key: u16) -> Option<&ParsedScreenMeta> {
+    pub(crate) fn screen(&self, key: u16) -> Option<&ParsedScreenMeta> {
         self.screens.iter().find(|s| s.screen_key == key)
     }
 }
 
-fn parse_snapshot_blob(blob: &[u8]) -> Option<ParsedSnapshot> {
+pub(crate) fn parse_snapshot_blob(blob: &[u8]) -> Option<ParsedSnapshot> {
     if blob.len() < 10 || &blob[..8] != b"GHOSTSNP" {
         return None;
     }
@@ -433,26 +455,33 @@ fn parse_screen_record(payload: &[u8]) -> Option<ParsedScreenMeta> {
     };
     let cursor_flags = payload[17];
     let pending_wrap = (cursor_flags & 1) != 0;
-    let pen = parse_style_entry(&payload[18..34]);
+    let cursor_protected = (cursor_flags & (1 << 1)) != 0;
+    let (pen, cursor_style_vt) = parse_style_entry(&payload[18..34]);
     let charset_raw = u16::from_le_bytes([payload[38], payload[39]]);
     let (charsets, active_charset) = decode_charset_state(charset_raw);
     let kitty_index = usize::from(payload[41]).min(7);
     let kitty_raw = &payload[42..50];
-    let kitty_stack = if kitty_index == 0 && (kitty_raw[0] & 1) == 0 {
-        Vec::new()
-    } else {
-        kitty_raw[..=kitty_index].iter().map(|b| b & 1).collect()
-    };
+    let kitty_stack = parse_kitty_ring(kitty_index, kitty_raw);
     let saved_present = payload[52] != 0;
-    let (saved_cursor, link_offset) = if saved_present && payload.len() >= 76 {
+    let (
+        saved_cursor,
+        saved_cursor_present,
+        saved_cursor_origin,
+        saved_cursor_protected,
+        saved_cursor_active_charset,
+        saved_cursor_style_vt,
+        link_offset,
+    ) = if saved_present && payload.len() >= 76 {
         let sc = &payload[53..76];
         let sx = u16::from_le_bytes([sc[0], sc[1]]);
         let sy = u16::from_le_bytes([sc[2], sc[3]]);
-        let spen = parse_style_entry(&sc[4..20]);
+        let (spen, sstyle) = parse_style_entry(&sc[4..20]);
         let sflags = sc[20];
+        let sprotected = (sflags & (1 << 0)) != 0;
         let spending_wrap = (sflags & (1 << 1)) != 0;
+        let sorigin = (sflags & (1 << 2)) != 0;
         let scharset_raw = u16::from_le_bytes([sc[21], sc[22]]);
-        let (scharsets, _) = decode_charset_state(scharset_raw);
+        let (scharsets, sgl) = decode_charset_state(scharset_raw);
         (
             CursorSnapshot {
                 point: GridPoint::new(RunnerLine(i32::from(sy)), Column(usize::from(sx))),
@@ -460,10 +489,23 @@ fn parse_screen_record(payload: &[u8]) -> Option<ParsedScreenMeta> {
                 input_needs_wrap: spending_wrap,
                 template: spen,
             },
+            true,
+            sorigin,
+            sprotected,
+            sgl,
+            sstyle,
             76usize,
         )
     } else {
-        (CursorSnapshot::default(), 53usize)
+        (
+            CursorSnapshot::default(),
+            false,
+            false,
+            false,
+            SnapshotCharsetIndex::G0,
+            vt::Style::default(),
+            53usize,
+        )
     };
     let cursor_hyperlink = payload.get(link_offset..).and_then(parse_hyperlink_entry);
     let mut template = pen;
@@ -480,19 +522,46 @@ fn parse_screen_record(payload: &[u8]) -> Option<ParsedScreenMeta> {
     Some(ParsedScreenMeta {
         screen_key,
         cursor,
+        cursor_protected,
+        cursor_style_vt,
         saved_cursor,
+        saved_cursor_present,
+        saved_cursor_origin,
+        saved_cursor_protected,
+        saved_cursor_active_charset,
+        saved_cursor_style_vt,
         visual_style,
         active_charset,
         kitty_stack,
     })
 }
 
-fn parse_style_entry(buf: &[u8]) -> CellSnapshot {
+/// Extract Ghostty's 8-slot Kitty keyboard `FlagStack` ring in oldest-to-newest
+/// order, capped to Phase 1 bit 0 (`DISAMBIGUATE_ESC_CODES`), stripping leading
+/// unused zero slots.
+fn parse_kitty_ring(kitty_index: usize, kitty_raw: &[u8]) -> Vec<u8> {
+    let mut ordered = [0u8; 8];
+    for (k, slot) in ordered.iter_mut().enumerate() {
+        *slot = kitty_raw[(kitty_index + 1 + k) % 8] & 1;
+    }
+    match ordered.iter().position(|&v| v != 0) {
+        Some(first) => ordered[first..].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+fn parse_style_entry(buf: &[u8]) -> (CellSnapshot, vt::Style) {
     let fg = parse_style_color(&buf[0..4]);
     let bg = parse_style_color(&buf[4..8]);
     let ul = parse_style_color(&buf[8..12]);
     let flags = u16::from_le_bytes([buf[12], buf[13]]);
-    CellSnapshot {
+    let style = vt::Style {
+        fg,
+        bg,
+        underline: ul,
+        flags,
+    };
+    let cell = CellSnapshot {
         c: ' ',
         fg: style_color_to_runner(fg, NamedColor::Foreground),
         bg: cell_bg_to_runner(
@@ -506,18 +575,14 @@ fn parse_style_entry(buf: &[u8]) -> CellSnapshot {
                 bg_palette: None,
                 bg_rgb: None,
             },
-            &vt::Style {
-                fg,
-                bg,
-                underline: ul,
-                flags,
-            },
+            &style,
         ),
         flags: CellFlags::from_vt_style(flags, CellWide::Narrow, false),
         zerowidth: Vec::new(),
         underline_color: style_underline_color_to_runner(ul),
         hyperlink: None,
-    }
+    };
+    (cell, style)
 }
 
 fn parse_style_color(buf: &[u8]) -> StyleColor {
