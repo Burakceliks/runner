@@ -766,16 +766,29 @@ fn local_mirror_parses_a_clear_scrollback_at_once() {
 fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
     use runner_core::protocol::terminal::{TerminalAttachment, TerminalSubscription};
     use runner_core::protocol::{EventSubscription, Request, Response, Transport};
-    struct Frames(mpsc::Receiver<TerminalFrame>);
+    struct Frames {
+        tx: mpsc::Sender<TerminalFrame>,
+        rx: mpsc::Receiver<TerminalFrame>,
+        cancelled: Arc<AtomicBool>,
+    }
     impl TerminalSubscription for Frames {
         fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
-            self.0.recv().map_err(|_| ClientError::msg("closed"))
+            let frame = self.rx.recv().map_err(|_| ClientError::msg("closed"))?;
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(ClientError::msg("cancelled"));
+            }
+            Ok(frame)
         }
         fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
-            Arc::new(|| {})
+            let tx = self.tx.clone();
+            let cancelled = Arc::clone(&self.cancelled);
+            Arc::new(move || {
+                cancelled.store(true, Ordering::Release);
+                let _ = tx.send(TerminalFrame::Resync);
+            })
         }
     }
-    struct Host(Mutex<Option<mpsc::Receiver<TerminalFrame>>>);
+    struct Host(Mutex<Option<Frames>>);
     impl Transport for Host {
         fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
             Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
@@ -784,7 +797,7 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
             unreachable!()
         }
         fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
-            let rx = self.0.lock().unwrap().take().unwrap();
+            let frames = self.0.lock().unwrap().take().unwrap();
             Ok(TerminalAttachment {
                 subscriber_id: 0,
                 snapshot: TerminalSnapshot {
@@ -799,7 +812,7 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
                     activity: None,
                     controller: Default::default(),
                 },
-                frames: Box::new(Frames(rx)),
+                frames: Box::new(frames),
             })
         }
     }
@@ -807,7 +820,11 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
     let wakes = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&wakes);
     let mirror = TerminalMirror::attach(
-        DaemonClient::new(Arc::new(Host(Mutex::new(Some(rx))))),
+        DaemonClient::new(Arc::new(Host(Mutex::new(Some(Frames {
+            tx: frames.clone(),
+            rx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }))))),
         "find".into(),
         Arc::new(move || {
             counted.fetch_add(1, Ordering::SeqCst);
@@ -3397,7 +3414,7 @@ fn benchmark_25_open_sessions_memory_threads_and_latency() {
         }
     }
 
-    // 2. Visible mirrors (`viewers == 1`): publish ViewportSnapshot per output chunk + lock-free paint reads.
+    // 2. Visible mirrors (`viewers == 1`): publish ViewportSnapshot per output chunk + published-slot Arc::clone reads.
     let views: Vec<_> = mirrors.iter().map(|m| m.view()).collect();
     let mut visible_mirror_feed_us = Vec::with_capacity(SESSIONS * 20);
     let mut paint_read_ns = Vec::with_capacity(SESSIONS * 40);
@@ -3480,19 +3497,32 @@ fn benchmark_25_open_sessions_memory_threads_and_latency() {
 fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
     use runner_core::protocol::terminal::{TerminalAttachment, TerminalSubscription};
     use runner_core::protocol::{EventSubscription, Request, Response, Transport};
-    struct Frames(mpsc::Receiver<TerminalFrame>);
+    struct Frames {
+        tx: mpsc::Sender<TerminalFrame>,
+        rx: mpsc::Receiver<TerminalFrame>,
+        cancelled: Arc<AtomicBool>,
+    }
     impl TerminalSubscription for Frames {
         fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
-            self.0.recv().map_err(|_| ClientError::msg("closed"))
+            let frame = self.rx.recv().map_err(|_| ClientError::msg("closed"))?;
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(ClientError::msg("cancelled"));
+            }
+            Ok(frame)
         }
         fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
-            Arc::new(|| {})
+            let tx = self.tx.clone();
+            let cancelled = Arc::clone(&self.cancelled);
+            Arc::new(move || {
+                cancelled.store(true, Ordering::Release);
+                let _ = tx.send(TerminalFrame::Resync);
+            })
         }
     }
     struct StaticHost {
         cols: u16,
         rows: u16,
-        rx: Mutex<Option<mpsc::Receiver<TerminalFrame>>>,
+        frames: Mutex<Option<Frames>>,
     }
     impl Transport for StaticHost {
         fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
@@ -3502,7 +3532,7 @@ fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
             unreachable!()
         }
         fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
-            let rx = self.rx.lock().unwrap().take().unwrap();
+            let frames = self.frames.lock().unwrap().take().unwrap();
             Ok(TerminalAttachment {
                 subscriber_id: 0,
                 snapshot: TerminalSnapshot {
@@ -3517,7 +3547,7 @@ fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
                     activity: None,
                     controller: Default::default(),
                 },
-                frames: Box::new(Frames(rx)),
+                frames: Box::new(frames),
             })
         }
     }
@@ -3528,7 +3558,11 @@ fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
         DaemonClient::new(Arc::new(StaticHost {
             cols: 20,
             rows: 4,
-            rx: Mutex::new(Some(rx1)),
+            frames: Mutex::new(Some(Frames {
+                tx: tx1.clone(),
+                rx: rx1,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            })),
         })),
         "tab-plain".into(),
         Arc::new(|| {}),
@@ -3552,7 +3586,11 @@ fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
         DaemonClient::new(Arc::new(StaticHost {
             cols: 10,
             rows: 4,
-            rx: Mutex::new(Some(rx2)),
+            frames: Mutex::new(Some(Frames {
+                tx: tx2.clone(),
+                rx: rx2,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            })),
         })),
         "tab-wrap".into(),
         Arc::new(|| {}),
@@ -3591,13 +3629,33 @@ fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
     type SharedFrameSink = Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>;
 
     struct PushQueue {
-        sink: Mutex<Option<SharedFrameSink>>,
+        state: Mutex<(
+            Option<SharedFrameSink>,
+            std::collections::VecDeque<TerminalFrame>,
+        )>,
     }
     impl PushQueue {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((None, std::collections::VecDeque::new())),
+            }
+        }
         fn push(&self, frame: TerminalFrame) {
-            if let Some(sink) = self.sink.lock().unwrap().as_ref() {
+            let ready = {
+                let mut guard = self.state.lock().unwrap();
+                if let Some(sink) = guard.0.as_ref() {
+                    Some((Arc::clone(sink), frame))
+                } else {
+                    guard.1.push_back(frame);
+                    None
+                }
+            };
+            if let Some((sink, frame)) = ready {
                 let _ = sink(Some(frame));
             }
+        }
+        fn has_sink(&self) -> bool {
+            self.state.lock().unwrap().0.is_some()
         }
     }
     struct PushFrames(Arc<PushQueue>);
@@ -3608,13 +3666,24 @@ fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
         fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
             let q = Arc::clone(&self.0);
             Arc::new(move || {
-                if let Some(sink) = q.sink.lock().unwrap().take() {
+                let sink = q.state.lock().unwrap().0.take();
+                if let Some(sink) = sink {
                     let _ = sink(None);
                 }
             })
         }
         fn install_sink(&mut self, sink: FrameSink) -> bool {
-            *self.0.sink.lock().unwrap() = Some(Arc::from(sink));
+            let sink: SharedFrameSink = Arc::from(sink);
+            let pending: Vec<TerminalFrame> = {
+                let mut guard = self.0.state.lock().unwrap();
+                guard.0 = Some(Arc::clone(&sink));
+                guard.1.drain(..).collect()
+            };
+            for frame in pending {
+                if !sink(Some(frame)) {
+                    break;
+                }
+            }
             true
         }
     }
@@ -3691,9 +3760,7 @@ fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
             Ok(TerminalAttachment {
                 subscriber_id: 1,
                 snapshot: self.0.lock().unwrap().take().unwrap(),
-                frames: Box::new(PushFrames(Arc::new(PushQueue {
-                    sink: Mutex::new(None),
-                }))),
+                frames: Box::new(PushFrames(Arc::new(PushQueue::new()))),
             })
         }
     }
@@ -3723,9 +3790,7 @@ fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
         }
         fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
             let snap = self.snaps.lock().unwrap().pop_front().unwrap();
-            let q = Arc::new(PushQueue {
-                sink: Mutex::new(None),
-            });
+            let q = Arc::new(PushQueue::new());
             self.queues.lock().unwrap().push(Arc::clone(&q));
             Ok(TerminalAttachment {
                 subscriber_id: 1,
@@ -3753,32 +3818,78 @@ fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
     assert_eq!(mirror.visible_lines()[0], "KEEPME");
     assert_eq!(mirror.output_activity().last_seq, 1);
 
-    // 1. Resync receives unavailable snapshot -> keeps KEEPME and seq=1.
+    // 1. Resync receives unavailable snapshot -> keeps KEEPME and seq=1,
+    // and ignores a Resized frame's sequence/dimensions while still applying its
+    // controller update.
+    assert!(wait_until(Duration::from_secs(2), || {
+        transport
+            .queues
+            .lock()
+            .unwrap()
+            .first()
+            .is_some_and(|q| q.has_sink())
+    }));
     transport.queues.lock().unwrap()[0].push(TerminalFrame::Resync);
     assert!(wait_until(Duration::from_secs(2), || {
-        transport.queues.lock().unwrap().len() >= 2
+        transport
+            .queues
+            .lock()
+            .unwrap()
+            .get(1)
+            .is_some_and(|q| q.has_sink())
     }));
+    let browser_controller = TerminalController::Browser {
+        channel: 1,
+        name: "Phone".into(),
+    };
+    transport.queues.lock().unwrap()[1].push(TerminalFrame::Resized {
+        seq: 5,
+        cols: 42,
+        rows: 11,
+        controller: browser_controller.clone(),
+    });
+    assert!(wait_until(Duration::from_secs(2), || {
+        mirror.control().controller == browser_controller
+    }));
+    assert_eq!(mirror.size(), (20, 4));
     assert_eq!(mirror.visible_lines()[0], "KEEPME");
     assert_eq!(mirror.output_activity().last_seq, 1);
 
     // 2. Resync receives corrupt binary snapshot -> retains KEEPME at seq=1,
-    // ignores normal output while awaiting recovery, and automatically recovers
-    // via bounded decode retry without any external Resync frame.
+    // ignores normal output and resize frames while awaiting recovery, and
+    // automatically recovers via bounded decode retry without an external Resync.
     transport.queues.lock().unwrap()[1].push(TerminalFrame::Resync);
     assert!(wait_until(Duration::from_secs(2), || {
-        transport.queues.lock().unwrap().len() >= 3
+        transport
+            .queues
+            .lock()
+            .unwrap()
+            .get(2)
+            .is_some_and(|q| q.has_sink())
     }));
-    // Send only normal output on the corrupt-step subscription (no manual Resync).
+    // Send normal output and a resize on the corrupt-step subscription (no manual Resync).
+    transport.queues.lock().unwrap()[2].push(TerminalFrame::Resized {
+        seq: 6,
+        cols: 50,
+        rows: 12,
+        controller: TerminalController::Desktop,
+    });
     transport.queues.lock().unwrap()[2].push(TerminalFrame::Output {
-        seq: 5,
+        seq: 7,
         bytes: b"IGNORED".to_vec(),
     });
     assert!(wait_until(Duration::from_secs(2), || {
         mirror.output_activity().last_seq == 4 && mirror.visible_lines()[0] == "KEEPMEMORE"
     }));
+    assert_eq!(mirror.size(), (20, 4));
     // Normal output on the automatically recovered subscription applies cleanly.
     assert!(wait_until(Duration::from_secs(2), || {
-        transport.queues.lock().unwrap().len() >= 4
+        transport
+            .queues
+            .lock()
+            .unwrap()
+            .get(3)
+            .is_some_and(|q| q.has_sink())
     }));
     transport.queues.lock().unwrap()[3].push(TerminalFrame::Output {
         seq: 5,
@@ -3789,6 +3900,99 @@ fn unavailable_and_corrupt_snapshots_never_blank_a_synced_mirror() {
     }));
 
     drop(mirror);
+
+    // 3. Fallback recv-based ResizedFrame while awaiting resync likewise keeps
+    // last_seq and dimensions intact while applying controller updates.
+    {
+        struct RecvQueue {
+            tx: mpsc::Sender<TerminalFrame>,
+            rx: mpsc::Receiver<TerminalFrame>,
+            cancelled: Arc<AtomicBool>,
+        }
+        impl TerminalSubscription for RecvQueue {
+            fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+                let frame = self.rx.recv().map_err(|_| ClientError::msg("closed"))?;
+                if self.cancelled.load(Ordering::Acquire) {
+                    return Err(ClientError::msg("cancelled"));
+                }
+                Ok(frame)
+            }
+            fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+                let tx = self.tx.clone();
+                let cancelled = Arc::clone(&self.cancelled);
+                Arc::new(move || {
+                    cancelled.store(true, Ordering::Release);
+                    let _ = tx.send(TerminalFrame::Resync);
+                })
+            }
+        }
+        struct RecvSeqTransport {
+            snaps: Mutex<std::collections::VecDeque<TerminalSnapshot>>,
+            senders: Mutex<Vec<mpsc::Sender<TerminalFrame>>>,
+        }
+        impl Transport for RecvSeqTransport {
+            fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
+                Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                unreachable!()
+            }
+            fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+                let snap = self.snaps.lock().unwrap().pop_front().unwrap();
+                let (tx, rx) = mpsc::channel();
+                self.senders.lock().unwrap().push(tx.clone());
+                Ok(TerminalAttachment {
+                    subscriber_id: 1,
+                    snapshot: snap,
+                    frames: Box::new(RecvQueue {
+                        tx,
+                        rx,
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                    }),
+                })
+            }
+        }
+        let good2 = model.snapshot(1);
+        let mut unavail2 = good2.clone();
+        unavail2.unavailable = true;
+        unavail2.bytes.clear();
+        let recv_transport = Arc::new(RecvSeqTransport {
+            snaps: Mutex::new(vec![good2, unavail2].into_iter().collect()),
+            senders: Mutex::new(Vec::new()),
+        });
+        let recv_mirror = TerminalMirror::attach(
+            DaemonClient::new(recv_transport.clone()),
+            "resync-recv-resize".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let _recv_view = recv_mirror.view();
+        recv_transport.senders.lock().unwrap()[0]
+            .send(TerminalFrame::Resync)
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            recv_transport.senders.lock().unwrap().len() >= 2
+        }));
+        let remote = TerminalController::Browser {
+            channel: 2,
+            name: "iPad".into(),
+        };
+        recv_transport.senders.lock().unwrap()[1]
+            .send(TerminalFrame::Resized {
+                seq: 9,
+                cols: 55,
+                rows: 15,
+                controller: remote.clone(),
+            })
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            recv_mirror.control().controller == remote
+        }));
+        assert_eq!(recv_mirror.size(), (20, 4));
+        assert_eq!(recv_mirror.output_activity().last_seq, 1);
+        drop(recv_mirror);
+    }
+
     for worker in model.stop_workers() {
         worker.join().unwrap();
     }
@@ -3951,11 +4155,28 @@ fn dec_2026_preserves_pre_hold_output_in_same_chunk_and_freezes_resync_while_hel
     type SharedFrameSink = Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>;
 
     struct PushQueue {
-        sink: Mutex<Option<SharedFrameSink>>,
+        state: Mutex<(
+            Option<SharedFrameSink>,
+            std::collections::VecDeque<TerminalFrame>,
+        )>,
     }
     impl PushQueue {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((None, std::collections::VecDeque::new())),
+            }
+        }
         fn push(&self, frame: TerminalFrame) {
-            if let Some(sink) = self.sink.lock().unwrap().as_ref() {
+            let ready = {
+                let mut guard = self.state.lock().unwrap();
+                if let Some(sink) = guard.0.as_ref() {
+                    Some((Arc::clone(sink), frame))
+                } else {
+                    guard.1.push_back(frame);
+                    None
+                }
+            };
+            if let Some((sink, frame)) = ready {
                 let _ = sink(Some(frame));
             }
         }
@@ -3969,7 +4190,17 @@ fn dec_2026_preserves_pre_hold_output_in_same_chunk_and_freezes_resync_while_hel
             Arc::new(|| {})
         }
         fn install_sink(&mut self, sink: FrameSink) -> bool {
-            *self.0.sink.lock().unwrap() = Some(Arc::from(sink));
+            let sink: SharedFrameSink = Arc::from(sink);
+            let pending: Vec<TerminalFrame> = {
+                let mut guard = self.0.state.lock().unwrap();
+                guard.0 = Some(Arc::clone(&sink));
+                guard.1.drain(..).collect()
+            };
+            for frame in pending {
+                if !sink(Some(frame)) {
+                    break;
+                }
+            }
             true
         }
     }
@@ -3986,9 +4217,7 @@ fn dec_2026_preserves_pre_hold_output_in_same_chunk_and_freezes_resync_while_hel
         }
         fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
             let snap = self.snaps.lock().unwrap().pop_front().unwrap();
-            let q = Arc::new(PushQueue {
-                sink: Mutex::new(None),
-            });
+            let q = Arc::new(PushQueue::new());
             self.queues.lock().unwrap().push(Arc::clone(&q));
             Ok(TerminalAttachment {
                 subscriber_id: 1,
@@ -4596,6 +4825,13 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     struct PushQueue {
         sink: Mutex<Option<SharedFrameSink>>,
     }
+    impl PushQueue {
+        fn new() -> Self {
+            Self {
+                sink: Mutex::new(None),
+            }
+        }
+    }
     struct PushFrames(Arc<PushQueue>);
     impl TerminalSubscription for PushFrames {
         fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
@@ -4610,19 +4846,19 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
         }
     }
     struct SlowMetadataTransport {
-        gate_entered: Mutex<Option<Sender<()>>>,
-        gate_release: Mutex<Option<mpsc::Receiver<()>>>,
+        gate: Mutex<Option<(Sender<()>, mpsc::Receiver<()>)>>,
+        metadata_calls: AtomicUsize,
         attaches: AtomicUsize,
         queues: Mutex<Vec<Arc<PushQueue>>>,
     }
     impl Transport for SlowMetadataTransport {
         fn call(&self, _: Request) -> std::result::Result<Response, ClientError> {
-            if let Some(entered) = self.gate_entered.lock().unwrap().take() {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
                 let _ = entered.send(());
-                if let Some(release) = self.gate_release.lock().unwrap().take() {
-                    let _ = release.recv_timeout(Duration::from_secs(5));
-                }
+                let _ = release.recv_timeout(Duration::from_secs(5));
             }
+            self.metadata_calls.fetch_add(1, Ordering::SeqCst);
             Ok(Response::terminal_metadata(Ok(TerminalMetadata::default())))
         }
         fn subscribe(&self) -> Box<dyn EventSubscription> {
@@ -4630,9 +4866,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
         }
         fn attach(&self, _: &str) -> std::result::Result<TerminalAttachment, ClientError> {
             let n = self.attaches.fetch_add(1, Ordering::SeqCst);
-            let q = Arc::new(PushQueue {
-                sink: Mutex::new(None),
-            });
+            let q = Arc::new(PushQueue::new());
             self.queues.lock().unwrap().push(Arc::clone(&q));
             let (seq, bytes) = if n == 0 {
                 (0, Vec::new())
@@ -4661,8 +4895,8 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let transport = Arc::new(SlowMetadataTransport {
-        gate_entered: Mutex::new(None),
-        gate_release: Mutex::new(None),
+        gate: Mutex::new(None),
+        metadata_calls: AtomicUsize::new(0),
         attaches: AtomicUsize::new(0),
         queues: Mutex::new(Vec::new()),
     });
@@ -4676,8 +4910,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
 
     // Arm the slow metadata gate so the consumer blocks on the first frame,
     // then flood > TERMINAL_QUEUE_CAPACITY frames non-blockingly into the sink.
-    *transport.gate_entered.lock().unwrap() = Some(entered_tx);
-    *transport.gate_release.lock().unwrap() = Some(release_rx);
+    *transport.gate.lock().unwrap() = Some((entered_tx, release_rx));
     let sink = transport.queues.lock().unwrap()[0]
         .sink
         .lock()
@@ -4712,37 +4945,299 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
     assert_eq!(transport.attaches.load(Ordering::SeqCst), 2);
 
     // Under sustained output traffic on a held DEC 2026 frame, the hold deadline
-    // must still flush promptly without being starved by queued frames.
+    // must flush before draining the remaining queued backlog.
+    assert!(wait_until(Duration::from_secs(2), || {
+        transport
+            .queues
+            .lock()
+            .unwrap()
+            .get(1)
+            .is_some_and(|q| q.sink.lock().unwrap().is_some())
+    }));
     let sink2 = transport.queues.lock().unwrap()[1]
         .sink
         .lock()
         .unwrap()
         .clone()
         .unwrap();
+    let calls_before_201 = transport.metadata_calls.load(Ordering::SeqCst);
     assert!(sink2(Some(TerminalFrame::Output {
         seq: 201,
         bytes: b"\r\n\x1b[?2026hHELD".to_vec(),
     })));
     assert!(wait_until(Duration::from_secs(2), || {
         mirror.sync_state().0.is_some()
+            && mirror.output_activity().last_seq == 201
+            && transport.metadata_calls.load(Ordering::SeqCst) > calls_before_201
     }));
     let deadline = mirror.sync_state().0.unwrap();
-    let mut seq = 202u64;
-    while Instant::now() < deadline + Duration::from_millis(60) {
-        let _ = sink2(Some(TerminalFrame::Output {
+
+    // Pause the actor inside `refresh_metadata()` on seq 202 while queuing a
+    // multi-slice backlog (`seq 203..=240`) into the bounded push mailbox.
+    let (gate1_entered_tx, gate1_entered_rx) = mpsc::channel();
+    let (gate1_release_tx, gate1_release_rx) = mpsc::channel();
+    *transport.gate.lock().unwrap() = Some((gate1_entered_tx, gate1_release_rx));
+    assert!(sink2(Some(TerminalFrame::Output {
+        seq: 202,
+        bytes: b".".to_vec(),
+    })));
+    gate1_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+
+    const BACKLOG_END: u64 = 240;
+    for seq in 203..=BACKLOG_END {
+        assert!(sink2(Some(TerminalFrame::Output {
             seq,
             bytes: b".".to_vec(),
-        }));
-        seq += 1;
-        thread::sleep(Duration::from_millis(5));
-        if mirror.sync_state().0.is_none() {
-            break;
-        }
+        })));
     }
+
+    // Wait for the real hold deadline to become overdue while the actor is held
+    // at Gate 1 with `seq 203..=240` queued ahead of it.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        let (_never_tx, wait_rx) = mpsc::channel::<()>();
+        let _ = wait_rx.recv_timeout(remaining + Duration::from_millis(5));
+    }
+
+    // Arm Gate 2 on the next `refresh_metadata()` call (after at most one
+    // PUSH_DRAIN_SLICE of backlog) and release Gate 1. The actor must flush the
+    // expired hold BEFORE draining the backlog, so when Gate 2 catches it
+    // mid-backlog, `HELD` is already published and `last_seq < BACKLOG_END`.
+    let (gate2_entered_tx, gate2_entered_rx) = mpsc::channel();
+    let (gate2_release_tx, gate2_release_rx) = mpsc::channel();
+    *transport.gate.lock().unwrap() = Some((gate2_entered_tx, gate2_release_rx));
+    gate1_release_tx.send(()).unwrap();
+    gate2_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+
+    assert!(
+        mirror.sync_state().0.is_none(),
+        "hold deadline must flush while backlog is still queued"
+    );
+    assert!(mirror.visible_lines().iter().any(|l| l.contains("HELD")));
+    let mid_seq = mirror.output_activity().last_seq;
+    assert!(
+        mid_seq < BACKLOG_END,
+        "expected hold release before backlog drained (last_seq={mid_seq}, end={BACKLOG_END})"
+    );
+
+    gate2_release_tx.send(()).unwrap();
     assert!(wait_until(Duration::from_secs(2), || {
-        mirror.sync_state().0.is_none() && mirror.visible_lines().iter().any(|l| l.contains("HELD"))
+        mirror.output_activity().last_seq == BACKLOG_END
     }));
     drop(mirror);
+}
+
+#[test]
+fn scroll_mark_is_split_invariant_across_su_rep_dl_alt_and_zero_scrollback() {
+    fn run_split(
+        setup: &[u8],
+        payload: &[u8],
+        split: usize,
+        cols: u16,
+        rows: u16,
+        scrollback: usize,
+    ) -> (Option<i32>, Option<i32>) {
+        let (mirror, _tx, _) = scripted_mirror(false);
+        mirror.configure(scrollback, CursorShape::Block, false);
+        mirror.resize_local(cols, rows);
+        if !setup.is_empty() {
+            mirror.test_feed(1, setup);
+        }
+        let start = mirror.scroll_mark();
+        mirror.test_feed(2, &payload[..split]);
+        let after_first = start.moved_since(mirror.scroll_mark());
+        mirror.test_feed(3, &payload[split..]);
+        let total = start.moved_since(mirror.scroll_mark());
+        (after_first, total)
+    }
+
+    // 1. Six `CSI 2 S` on 20×4 alternate screen AND on primary with scrollback=0:
+    //    always exactly 12 rows at every byte split offset.
+    let six_su2 = b"\x1b[2S".repeat(6);
+    for (setup, sb) in [
+        (b"\x1b[?1049h\x1b[4;1H".as_slice(), 100usize),
+        (b"\x1b[4;1H".as_slice(), 0usize),
+    ] {
+        for split in 0..=six_su2.len() {
+            let (_, total) = run_split(setup, &six_su2, split, 20, 4, sb);
+            assert_eq!(total, Some(12), "SU 2 x6 split={split} sb={sb}");
+        }
+    }
+
+    // 2. `CSI 100 b` (REP) past a 4-row screen (1x = 5 rows, 6x = 30 rows) on
+    //    alternate screen and zero-scrollback primary at every byte split offset.
+    for (count, expected) in [(1usize, 5i32), (6usize, 30i32)] {
+        let rep = b"\x1b[100b".repeat(count);
+        for (setup, sb) in [
+            (b"\x1b[?1049h\x1b[4;1Hx".as_slice(), 100usize),
+            (b"\x1b[4;1Hx".as_slice(), 0usize),
+        ] {
+            for split in 0..=rep.len() {
+                let (_, total) = run_split(setup, &rep, split, 20, 4, sb);
+                assert_eq!(
+                    total,
+                    Some(expected),
+                    "REP 100 x{count} split={split} sb={sb}"
+                );
+            }
+        }
+    }
+
+    // 3. `DL` (`CSI n M`) at row 0 (top of region) counts exact deleted rows,
+    //    while `DL` below row 0 does not move row 0 off the top.
+    let dl_mix = b"\x1b[1;1H\x1b[2M\x1b[2;1H\x1b[2M\x1b[1;1H\x1b[1M";
+    for (setup, sb) in [
+        (b"".as_slice(), 0usize),
+        (b"\x1b[?1049h".as_slice(), 100usize),
+    ] {
+        for split in 0..=dl_mix.len() {
+            let (_, total) = run_split(setup, dl_mix, split, 20, 4, sb);
+            assert_eq!(total, Some(3), "DL mix split={split} sb={sb}");
+        }
+    }
+
+    // 4. Temporary alternate-screen excursion inside one write isolates alt
+    //    scrolls from primary's counter; splits landing inside alt rebuild epoch.
+    let prefix = b"\x1b[4;1H\n\n";
+    let alt_excursion = b"\x1b[?1049h\x1b[4;1H\x1b[2S\x1b[2S\x1b[2S\x1b[?1049l";
+    let suffix = b"\x1b[4;1H\n\n\n";
+    let mut excursion_stream = Vec::new();
+    excursion_stream.extend_from_slice(prefix);
+    excursion_stream.extend_from_slice(alt_excursion);
+    excursion_stream.extend_from_slice(suffix);
+    for sb in [0usize, 100] {
+        // Whole stream in one write: 2 + 3 = 5 primary rows; 6 alt rows excluded.
+        let (_, total) = run_split(b"", &excursion_stream, 0, 20, 4, sb);
+        assert_eq!(total, Some(5), "alt excursion whole sb={sb}");
+        for split in 0..=excursion_stream.len() {
+            let (after_first, total) = run_split(b"", &excursion_stream, split, 20, 4, sb);
+            if after_first.is_some() {
+                assert_eq!(
+                    total,
+                    Some(5),
+                    "alt excursion primary split={split} sb={sb}"
+                );
+            } else {
+                // Split ended on alternate screen, so epoch rebuilt.
+                assert_eq!(total, None, "alt excursion mid-alt split={split} sb={sb}");
+            }
+        }
+        // Ending on alternate screen always invalidates primary scroll marks.
+        let (_, end_alt) = run_split(b"", b"\x1b[4;1H\n\x1b[?1049h\x1b[2S", 0, 20, 4, sb);
+        assert_eq!(end_alt, None, "end on alt sb={sb}");
+    }
+}
+
+#[test]
+fn companion_vt_preserves_saved_pending_wrap_charsets_overline_and_primary_origin() {
+    struct Host;
+    impl TerminalHost for Host {
+        fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn report_input_state(&self, _: &str, _: InputObservation) {}
+        fn set_live_title(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+            Ok(())
+        }
+        fn is_local_host(&self, _: &str) -> bool {
+            true
+        }
+        fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+    }
+
+    let cases: &[(&str, &[u8], &[u8])] = &[
+        ("saved-wrap", b"12345678\x1b7\x1b[3;2H", b"\x1b8Z"),
+        (
+            "saved-wide-wrap",
+            b"123456\xe7\x95\x8c\x1b7\x1b[3;2H",
+            b"\x1b8Z",
+        ),
+        (
+            "saved-wrap-alt",
+            b"\x1b[?1049h12345678\x1b7\x1b[3;2H",
+            b"\x1b8Z",
+        ),
+        (
+            "cursor-wrap-park",
+            b"12345678\x1b[?1049hALT",
+            b"\x1b[?1049lZ",
+        ),
+        (
+            "primary-origin-after-alt",
+            b"1234\x1b[2;3r\x1b[?6h\x1b[2;3H\x1b[?1049hALT",
+            b"\x1b[?1049lZ",
+        ),
+        ("saved-DEC-line", b"\x1b(0\x1b7\x1b(B", b"\x1b8qx"),
+        ("saved-ascii", b"\x1b(B\x1b7\x1b(0", b"\x1b8qx"),
+        ("active-DEC", b"\x1b7\x1b(0", b"qx"),
+        ("saved-british", b"\x1b(A\x1b7\x1b(B", b"\x1b8#"),
+    ];
+
+    for &(name, init, follow) in cases {
+        let model =
+            TerminalModel::new(Arc::new(Host), name.into(), 8, 4, ModelOptions::default()).unwrap();
+        model.feed_output(1, init);
+        let vt_snap = model.snapshot_with_history(1, 0);
+        let mut remote = crate::replay::Terminal::from_snapshot(&vt_snap).unwrap();
+        assert_eq!(
+            remote.screen().visible_lines(),
+            model.visible_lines(),
+            "{name}: pre-follow lines mismatch"
+        );
+        model.feed_output(2, follow);
+        remote.advance(follow);
+        assert_eq!(
+            remote.screen().visible_lines(),
+            model.visible_lines(),
+            "{name}: post-follow lines mismatch"
+        );
+        for w in model.stop_workers() {
+            w.join().unwrap();
+        }
+    }
+
+    // Verify SGR 53 (OVERLINE) round-trips on both saved and active pens.
+    let model = TerminalModel::new(
+        Arc::new(Host),
+        "overline-pen".into(),
+        8,
+        4,
+        ModelOptions::default(),
+    )
+    .unwrap();
+    model.feed_output(1, b"\x1b[53m\x1b7\x1b[0m\x1b[53mA");
+    let vt_snap = model.snapshot_with_history(1, 0);
+    let mut remote_vt = crate::vt::Terminal::new(&crate::vt::TerminalConfig {
+        cols: 8,
+        rows: 4,
+        ..crate::vt::TerminalConfig::default()
+    })
+    .unwrap();
+    remote_vt.vt_write(&vt_snap.bytes);
+    assert_ne!(
+        remote_vt.cursor_sgr_style().flags & crate::vt::STYLE_FLAG_OVERLINE,
+        0,
+        "active overline pen should round-trip through companion VT snapshot"
+    );
+    remote_vt.vt_write(b"\x1b[0m\x1b8");
+    assert_ne!(
+        remote_vt.cursor_sgr_style().flags & crate::vt::STYLE_FLAG_OVERLINE,
+        0,
+        "saved overline pen should round-trip through companion VT snapshot"
+    );
+    for w in model.stop_workers() {
+        w.join().unwrap();
+    }
 }
 
 #[test]

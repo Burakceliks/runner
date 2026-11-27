@@ -336,11 +336,13 @@ pub(crate) struct ParsedScreenMeta {
     pub(crate) cursor: CursorSnapshot,
     pub(crate) cursor_protected: bool,
     pub(crate) cursor_style_vt: vt::Style,
+    pub(crate) raw_charsets: [u8; 4],
     pub(crate) saved_cursor: CursorSnapshot,
     pub(crate) saved_cursor_present: bool,
     pub(crate) saved_cursor_origin: bool,
     pub(crate) saved_cursor_protected: bool,
     pub(crate) saved_cursor_active_charset: SnapshotCharsetIndex,
+    pub(crate) saved_raw_charsets: [u8; 4],
     pub(crate) saved_cursor_style_vt: vt::Style,
     pub(crate) visual_style: CursorShape,
     pub(crate) active_charset: SnapshotCharsetIndex,
@@ -354,11 +356,13 @@ impl Default for ParsedScreenMeta {
             cursor: CursorSnapshot::default(),
             cursor_protected: false,
             cursor_style_vt: vt::Style::default(),
+            raw_charsets: [0; 4],
             saved_cursor: CursorSnapshot::default(),
             saved_cursor_present: false,
             saved_cursor_origin: false,
             saved_cursor_protected: false,
             saved_cursor_active_charset: SnapshotCharsetIndex::G0,
+            saved_raw_charsets: [0; 4],
             saved_cursor_style_vt: vt::Style::default(),
             visual_style: CursorShape::Block,
             active_charset: SnapshotCharsetIndex::G0,
@@ -458,7 +462,7 @@ fn parse_screen_record(payload: &[u8]) -> Option<ParsedScreenMeta> {
     let cursor_protected = (cursor_flags & (1 << 1)) != 0;
     let (pen, cursor_style_vt) = parse_style_entry(&payload[18..34]);
     let charset_raw = u16::from_le_bytes([payload[38], payload[39]]);
-    let (charsets, active_charset) = decode_charset_state(charset_raw);
+    let (charsets, raw_charsets, active_charset) = decode_charset_state(charset_raw);
     let kitty_index = usize::from(payload[41]).min(7);
     let kitty_raw = &payload[42..50];
     let kitty_stack = parse_kitty_ring(kitty_index, kitty_raw);
@@ -469,6 +473,7 @@ fn parse_screen_record(payload: &[u8]) -> Option<ParsedScreenMeta> {
         saved_cursor_origin,
         saved_cursor_protected,
         saved_cursor_active_charset,
+        saved_raw_charsets,
         saved_cursor_style_vt,
         link_offset,
     ) = if saved_present && payload.len() >= 76 {
@@ -481,7 +486,7 @@ fn parse_screen_record(payload: &[u8]) -> Option<ParsedScreenMeta> {
         let spending_wrap = (sflags & (1 << 1)) != 0;
         let sorigin = (sflags & (1 << 2)) != 0;
         let scharset_raw = u16::from_le_bytes([sc[21], sc[22]]);
-        let (scharsets, sgl) = decode_charset_state(scharset_raw);
+        let (scharsets, sraw_charsets, sgl) = decode_charset_state(scharset_raw);
         (
             CursorSnapshot {
                 point: GridPoint::new(RunnerLine(i32::from(sy)), Column(usize::from(sx))),
@@ -493,6 +498,7 @@ fn parse_screen_record(payload: &[u8]) -> Option<ParsedScreenMeta> {
             sorigin,
             sprotected,
             sgl,
+            sraw_charsets,
             sstyle,
             76usize,
         )
@@ -503,6 +509,7 @@ fn parse_screen_record(payload: &[u8]) -> Option<ParsedScreenMeta> {
             false,
             false,
             SnapshotCharsetIndex::G0,
+            [0; 4],
             vt::Style::default(),
             53usize,
         )
@@ -524,11 +531,13 @@ fn parse_screen_record(payload: &[u8]) -> Option<ParsedScreenMeta> {
         cursor,
         cursor_protected,
         cursor_style_vt,
+        raw_charsets,
         saved_cursor,
         saved_cursor_present,
         saved_cursor_origin,
         saved_cursor_protected,
         saved_cursor_active_charset,
+        saved_raw_charsets,
         saved_cursor_style_vt,
         visual_style,
         active_charset,
@@ -593,20 +602,25 @@ fn parse_style_color(buf: &[u8]) -> StyleColor {
     }
 }
 
-fn decode_charset_state(raw: u16) -> ([SnapshotStandardCharset; 4], SnapshotCharsetIndex) {
-    let slot = |shift: u16| match (raw >> shift) & 0x3 {
-        // Ghostty `charsets.Charset`: 0 = ascii, 1 = dec_special, 2 = uk, ...
-        1 => SnapshotStandardCharset::SpecialCharacterAndLineDrawing,
+fn decode_charset_state(raw: u16) -> ([SnapshotStandardCharset; 4], [u8; 4], SnapshotCharsetIndex) {
+    // Ghostty `charsets.Charset`: 0 = utf8, 1 = ascii, 2 = british, 3 = dec_special.
+    let raw_slots = [
+        (raw & 0x3) as u8,
+        ((raw >> 2) & 0x3) as u8,
+        ((raw >> 4) & 0x3) as u8,
+        ((raw >> 6) & 0x3) as u8,
+    ];
+    let charsets = raw_slots.map(|code| match code {
+        3 => SnapshotStandardCharset::SpecialCharacterAndLineDrawing,
         _ => SnapshotStandardCharset::Ascii,
-    };
-    let charsets = [slot(0), slot(2), slot(4), slot(6)];
+    });
     let gl = match (raw >> 8) & 0x3 {
         1 => SnapshotCharsetIndex::G1,
         2 => SnapshotCharsetIndex::G2,
         3 => SnapshotCharsetIndex::G3,
         _ => SnapshotCharsetIndex::G0,
     };
-    (charsets, gl)
+    (charsets, raw_slots, gl)
 }
 
 fn parse_hyperlink_entry(buf: &[u8]) -> Option<RunnerHyperlink> {

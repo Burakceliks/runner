@@ -3138,6 +3138,17 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * Output type: GhosttyTerminalMemoryUsage *
    */
   GHOSTTY_TERMINAL_DATA_MEMORY_USAGE = 42,
+
+  /**
+   * Monotonic count of rows scrolled upward off the top of the active screen
+   * (into scrollback or discarded on no-scrollback screens).
+   *
+   * Maintained independently per screen (primary vs. alternate) so temporary
+   * alternate-screen excursions do not alter the primary screen's count.
+   *
+   * Output type: uint64_t *
+   */
+  GHOSTTY_TERMINAL_DATA_SCROLL_UP_ROWS = 43,
   GHOSTTY_TERMINAL_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyTerminalData;
 

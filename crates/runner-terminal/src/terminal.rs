@@ -482,6 +482,7 @@ enum MirrorCommand {
         seq: u64,
         cols: u16,
         rows: u16,
+        controller: TerminalController,
         reply: Sender<bool>,
     },
     #[cfg(test)]
@@ -684,7 +685,7 @@ struct MirrorActor {
     frozen_snapshot: Option<Arc<ViewportSnapshot>>,
     selection: Option<SelectionState>,
     visible_scanner: VisibleTextScanner,
-    last_visible_text_hash: u64,
+    last_visible_text_hash: Option<u64>,
     scroll_mark: find::ScrollMark,
 }
 
@@ -868,6 +869,14 @@ impl MirrorActor {
         let wrote_printable = self.visible_scanner.feed(bytes);
         let has_viewers = self.shared.viewers.load(Ordering::Acquire) > 0;
         let display_offset = self.term.display_offset_from_bottom();
+        let before_hash = if wrote_printable {
+            None
+        } else {
+            Some(
+                self.last_visible_text_hash
+                    .unwrap_or_else(|| self.term.active_visible_text_state().1),
+            )
+        };
 
         let mut effects = Vec::new();
         let mut pre_hold_screen: Option<ScreenData> = None;
@@ -952,11 +961,15 @@ impl MirrorActor {
             self.selection = None;
         }
 
-        let (has_paint, after_hash) = self.term.active_visible_text_state();
-        let wrote_visible = wrote_printable || after_hash != self.last_visible_text_hash;
-        self.last_visible_text_hash = after_hash;
-
         if held_now {
+            let wrote_visible = if wrote_printable {
+                self.last_visible_text_hash = None;
+                true
+            } else {
+                let (_, after_hash) = self.term.active_visible_text_state();
+                self.last_visible_text_hash = Some(after_hash);
+                Some(after_hash) != before_hash
+            };
             self.sync_wrote_visible |= wrote_visible;
             let frozen_has_paint = {
                 let published = self.shared.published.lock().unwrap();
@@ -973,6 +986,14 @@ impl MirrorActor {
             );
             self.sync_shared_metadata();
         } else if !has_viewers {
+            let (has_paint, wrote_visible) = if wrote_printable {
+                self.last_visible_text_hash = None;
+                (self.term.active_has_visible_text(), true)
+            } else {
+                let (has_paint, after_hash) = self.term.active_visible_text_state();
+                self.last_visible_text_hash = Some(after_hash);
+                (has_paint, Some(after_hash) != before_hash)
+            };
             let synced = std::mem::take(&mut self.sync_wrote_visible);
             finish_parsed_chunk_paint(
                 &mut self.sequence,
@@ -992,6 +1013,24 @@ impl MirrorActor {
                 &mut self.render_state,
                 self.default_cursor_hidden,
             );
+            let at_bottom = data.view().display_offset() == 0;
+            let (has_paint, wrote_visible) = if wrote_printable {
+                self.last_visible_text_hash = None;
+                let has_paint = if at_bottom {
+                    data.has_visible_text()
+                } else {
+                    self.term.active_has_visible_text()
+                };
+                (has_paint, true)
+            } else {
+                let (has_paint, after_hash) = if at_bottom {
+                    data.visible_text_state()
+                } else {
+                    self.term.active_visible_text_state()
+                };
+                self.last_visible_text_hash = Some(after_hash);
+                (has_paint, Some(after_hash) != before_hash)
+            };
             let synced = std::mem::take(&mut self.sync_wrote_visible);
             finish_parsed_chunk_paint(
                 &mut self.sequence,
@@ -1070,8 +1109,8 @@ impl MirrorActor {
             self.frozen_snapshot = None;
             let wrote_visible = std::mem::take(&mut self.sync_wrote_visible);
             let seq = active_output_seq(&self.sequence);
-            let (has_paint, after_hash) = self.term.active_visible_text_state();
-            self.last_visible_text_hash = after_hash;
+            self.last_visible_text_hash = None;
+            let has_paint = self.term.active_has_visible_text();
             let mode = TerminalModeFlags::from_vt(&self.term);
             if !previous_mode.intersects(TerminalModeFlags::MOUSE_MODE)
                 && mode.intersects(TerminalModeFlags::MOUSE_MODE)
@@ -1212,8 +1251,8 @@ impl MirrorActor {
         self.has_synced_view = true;
         self.awaiting_resync = false;
         self.decode_retry = None;
-        let (has_visible_text, text_hash) = self.term.active_visible_text_state();
-        self.last_visible_text_hash = text_hash;
+        self.last_visible_text_hash = None;
+        let has_visible_text = snapshot.activity.is_none() && self.term.active_has_visible_text();
 
         if held {
             self.render_hold_deadline = Some(Instant::now() + MIRROR_SYNC_HOLD_TIMEOUT);
@@ -1358,14 +1397,7 @@ impl MirrorActor {
                     rows,
                     controller,
                 } => {
-                    if seq > self.sequence.last {
-                        self.sequence.last = seq;
-                        let now = Instant::now();
-                        self.release_burst(now);
-                        self.resize_local(cols, rows);
-                        if self.shared.apply_controller(controller) {
-                            (self.shared.waker)();
-                        }
+                    if self.apply_resized_frame(seq, cols, rows, controller) {
                         changed = true;
                     }
                 }
@@ -1384,6 +1416,32 @@ impl MirrorActor {
             self.shared.wake_viewers();
         }
         processed > 0
+    }
+
+    fn apply_resized_frame(
+        &mut self,
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        controller: TerminalController,
+    ) -> bool {
+        if seq <= self.sequence.last {
+            return false;
+        }
+        if self.awaiting_resync {
+            if self.shared.apply_controller(controller) {
+                (self.shared.waker)();
+            }
+            return false;
+        }
+        self.sequence.last = seq;
+        let now = Instant::now();
+        self.release_burst(now);
+        self.resize_local(cols, rows);
+        if self.shared.apply_controller(controller) {
+            (self.shared.waker)();
+        }
+        true
     }
 
     fn resize_local(&mut self, cols: u16, rows: u16) {
@@ -1405,7 +1463,7 @@ impl MirrorActor {
             let _ = self.term.clear_selection();
             self.selection = None;
         }
-        self.last_visible_text_hash = self.term.active_visible_text_state().1;
+        self.last_visible_text_hash = None;
         self.publish_live_viewport(false);
     }
 
@@ -1690,17 +1748,11 @@ impl MirrorActor {
                 seq,
                 cols,
                 rows,
+                controller,
                 reply,
             } => {
-                if seq > self.sequence.last {
-                    self.sequence.last = seq;
-                    let now = Instant::now();
-                    self.release_burst(now);
-                    self.resize_local(cols, rows);
-                    let _ = reply.send(true);
-                } else {
-                    let _ = reply.send(false);
-                }
+                let applied = self.apply_resized_frame(seq, cols, rows, controller);
+                let _ = reply.send(applied);
             }
             #[cfg(test)]
             MirrorCommand::ResizeLocal { cols, rows, reply } => {
@@ -2011,12 +2063,7 @@ impl Drop for TerminalMirror {
             }
         }
         if let Some(worker) = worker {
-            if worker.thread.thread().id() != thread::current().id()
-                && worker
-                    .exited
-                    .recv_timeout(Duration::from_millis(50))
-                    .is_ok()
-            {
+            if worker.thread.thread().id() != thread::current().id() {
                 let _ = worker.thread.join();
             }
         }
@@ -2044,7 +2091,6 @@ impl TerminalControl {
 
 struct FrameWorker {
     state: Arc<Mutex<FrameWorkerState>>,
-    exited: mpsc::Receiver<()>,
     thread: thread::JoinHandle<()>,
 }
 
@@ -2120,17 +2166,9 @@ impl TerminalMirror {
             cancel: frames.cancellation(),
         }));
         let stopped = stop.clone();
-        let (exited_tx, exited_rx) = mpsc::channel();
         let worker = thread::Builder::new()
             .name(format!("native-term-frames-{}", self.shared.session_id))
             .spawn(move || {
-                struct ExitSignal(mpsc::Sender<()>);
-                impl Drop for ExitSignal {
-                    fn drop(&mut self) {
-                        let _ = self.0.send(());
-                    }
-                }
-                let _exit_signal = ExitSignal(exited_tx);
                 loop {
                     let frame = match frames.recv() {
                         Ok(frame) => frame,
@@ -2159,19 +2197,17 @@ impl TerminalMirror {
                                 controller,
                             } => {
                                 let (tx, rx) = mpsc::channel();
-                                let applied = mirror
+                                let _ = mirror
                                     .cmd_tx
                                     .send(MirrorCommand::ResizedFrame {
                                         seq,
                                         cols,
                                         rows,
+                                        controller,
                                         reply: tx,
                                     })
                                     .is_ok()
                                     && rx.recv().unwrap_or(false);
-                                if applied && mirror.shared.apply_controller(controller) {
-                                    (mirror.shared.waker)();
-                                }
                                 mirror.refresh_metadata();
                                 mirror.wake_viewers();
                                 true
@@ -2230,7 +2266,6 @@ impl TerminalMirror {
             .context("spawn terminal mirror frames")?;
         *self.frame_worker.lock().unwrap() = Some(FrameWorker {
             state: stop,
-            exited: exited_rx,
             thread: worker,
         });
         Ok(())
@@ -2341,7 +2376,6 @@ impl TerminalMirror {
                         true,
                     )?;
                     let render_state = RenderState::new()?;
-                    let last_visible_text_hash = term.active_visible_text_state().1;
                     Ok(MirrorActor {
                         term,
                         render_state,
@@ -2367,7 +2401,7 @@ impl TerminalMirror {
                         frozen_snapshot: None,
                         selection: None,
                         visible_scanner: VisibleTextScanner::default(),
-                        last_visible_text_hash,
+                        last_visible_text_hash: None,
                         scroll_mark: find::ScrollMark::default(),
                     })
                 })();
@@ -2502,7 +2536,8 @@ impl TerminalMirror {
         (self.shared.waker)();
     }
 
-    /// Latest published immutable viewport snapshot for lock-free GPUI painting.
+    /// Latest published immutable viewport snapshot for GPUI painting without
+    /// blocking on `vt_write` (takes the short published-slot mutex to clone the `Arc`).
     pub fn viewport_snapshot(&self) -> Arc<ViewportSnapshot> {
         if self.shared.viewport_dirty.load(Ordering::Acquire) {
             self.sync_viewport();

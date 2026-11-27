@@ -107,6 +107,50 @@ impl ScreenData {
         }
     }
 
+    /// Fast pure-Rust check whether any cell in this snapshot carries
+    /// non-whitespace, non-control visible text.
+    pub(crate) fn has_visible_text(&self) -> bool {
+        self.cells
+            .iter()
+            .any(|cell| !cell.c.is_whitespace() && !cell.c.is_control())
+    }
+
+    /// Pure-Rust equivalent of `vt::Terminal::active_visible_text_state()` over
+    /// the stored viewport rows (`0..self.rows`). Callers only use this when
+    /// `self.display_offset == 0` so the viewport coincides with the active screen.
+    pub(crate) fn visible_text_state(&self) -> (bool, u64) {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        #[inline]
+        fn mix_u32(hash: &mut u64, value: u32) {
+            for b in value.to_le_bytes() {
+                *hash ^= u64::from(b);
+                *hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
+
+        let mut has_visible = false;
+        let mut hash = FNV_OFFSET;
+        mix_u32(&mut hash, self.cols as u32);
+        mix_u32(&mut hash, self.rows as u32);
+
+        let base_row = self.stored_rows.saturating_sub(self.rows);
+        for row_off in 0..self.rows {
+            let row_start = (base_row + row_off) * self.cols;
+            let row_cells = &self.cells[row_start..row_start + self.cols];
+            if let Some(end_x) = row_cells.iter().rposition(|cell| cell.c != ' ') {
+                for cell in &row_cells[..=end_x] {
+                    mix_u32(&mut hash, cell.c as u32);
+                    if !has_visible && !cell.c.is_whitespace() && !cell.c.is_control() {
+                        has_visible = true;
+                    }
+                }
+            }
+            mix_u32(&mut hash, u32::MAX);
+        }
+        (has_visible, hash)
+    }
+
     /// Build a viewport-only snapshot from an already-updated `RenderState` and
     /// its owning `vt::Terminal`. Only iterates the visible viewport rows
     /// (`O(viewport_cells)`), keeping paint-path publication fast regardless of

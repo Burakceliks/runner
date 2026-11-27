@@ -1,13 +1,13 @@
 //! Find in terminal: the query's pattern, its matches over a screen's active
-//! grid, and the scroll-mark tracker built on `libghostty-vt`'s tracked grid
-//! references.
+//! grid, and the scroll-mark tracker backed by `libghostty-vt`'s native
+//! per-screen scroll-up row counter.
 
 use regex::Regex;
 use unicode_width::UnicodeWidthChar as _;
 
 use crate::screen::{ScreenGuard, ScreenView};
 use crate::types::{CellFlags, Column, FindMatch, GridPoint, Line};
-use crate::vt::{ActiveScreen, GridPointTag, Terminal as VtTerminal, TrackedGridRef};
+use crate::vt::Terminal as VtTerminal;
 
 /// Counts past this many read as "1000+".
 pub const MATCH_LIMIT: usize = 1000;
@@ -506,13 +506,8 @@ fn locate_view(view: &ScreenView<'_>, regex: &Regex, carried: &FindMatch) -> Opt
 }
 
 /// Measures how far active-screen content moved up across one VT write using
-/// `libghostty-vt`'s tracked grid references (`grid_ref_tracked.h`), without
-/// needing a custom VT parser proxy.
-///
-/// Ordinary writes (`bytes.len() <= chunk_limit`) run as a single `vt_write`.
-/// Only bursts large enough to evict a tracked pin past scrollback are sliced
-/// into bounded chunks so the returned line count stays exact across whole-page
-/// scrollback eviction and mid-burst alternate-screen excursions.
+/// `libghostty-vt`'s native per-screen upward scroll-row counter
+/// (`GHOSTTY_TERMINAL_DATA_SCROLL_UP_ROWS`), without any Rust VT byte scanner.
 pub(crate) struct ScrollTrack;
 
 impl ScrollTrack {
@@ -525,181 +520,13 @@ impl ScrollTrack {
             return Some(0);
         }
         let started_screen = term.active_screen();
-        let was_alt = started_screen == ActiveScreen::Alternate;
-        let rows = usize::from(term.rows()).max(1);
-        let cols = usize::from(term.cols()).max(1);
-        let max_lines = if !was_alt && !term.scrollback_disabled() {
-            term.scrollback_max_lines().unwrap_or(usize::MAX)
-        } else {
-            0
-        };
-        let has_scrollback = !was_alt && !term.scrollback_disabled() && max_lines > 0;
-        let scrollback_chunk_limit = (max_lines / 2).max(rows.saturating_sub(1)).max(1);
-
-        let mut top = term.track_grid_ref(GridPointTag::Active, 0, 0).ok();
-        let mut bottom = (rows > 1)
-            .then(|| {
-                term.track_grid_ref(GridPointTag::Active, 0, (rows - 1) as u32)
-                    .ok()
-            })
-            .flatten();
-
-        let mut total_moved = 0usize;
-        let mut remaining = bytes;
-        while !remaining.is_empty() {
-            let split = if has_scrollback {
-                remaining.len().min(scrollback_chunk_limit)
-            } else {
-                next_no_scrollback_chunk_len(remaining, cols, rows, !term.vt_ground())
-            };
-            let (chunk, rest) = remaining.split_at(split);
-            remaining = rest;
-            feed(term, chunk);
-            // Tracked refs remain bound to `started_screen` across temporary
-            // alternate-screen excursions (`grid_ref_tracked.h`); wait until
-            // returning to `started_screen` to measure primary-screen movement.
-            if term.active_screen() != started_screen {
-                continue;
-            }
-            let delta =
-                measure_scroll_delta(term, has_scrollback, rows, top.as_ref(), bottom.as_ref());
-            total_moved = total_moved.saturating_add(delta);
-            if !remaining.is_empty() {
-                if let Some(pin) = top.as_mut() {
-                    let _ = pin.set(term, GridPointTag::Active, 0, 0);
-                }
-                if let Some(pin) = bottom.as_mut() {
-                    let _ = pin.set(term, GridPointTag::Active, 0, (rows - 1) as u32);
-                }
-            }
-        }
-
+        let before = term.scroll_up_rows();
+        feed(term, bytes);
         if term.active_screen() != started_screen {
             return None;
         }
-        Some(total_moved)
+        Some(usize::try_from(term.scroll_up_rows().wrapping_sub(before)).unwrap_or(usize::MAX))
     }
-}
-
-/// Split a `no_scrollback` slice (alternate screen or `scrollback == 0`) so
-/// each chunk can scroll the screen at most `rows - 1` times. That keeps the
-/// bottom-row tracked pin strictly above the clamped top boundary for `\n`,
-/// `VT`, `FF`, `ESC D` (IND), `ESC E` (NEL), C1 `0x84`/`0x85`, `CSI S`, and
-/// auto-wrapping text while leaving ordinary cursor/SGR frames in one write.
-fn next_no_scrollback_chunk_len(bytes: &[u8], cols: usize, rows: usize, in_escape: bool) -> usize {
-    let budget = rows.saturating_sub(1).max(1);
-    let mut scrolls = 0usize;
-    let mut wrap_bytes = 0usize;
-    let mut i = 0usize;
-    if in_escape && matches!(bytes.first(), Some(b'D' | b'E' | b'S')) {
-        scrolls += 1;
-        i = 1;
-        if scrolls >= budget {
-            return i;
-        }
-    }
-    while i < bytes.len() {
-        let b = bytes[i];
-        match b {
-            b'\n' | 0x0b | 0x0c | 0x84 | 0x85 => {
-                scrolls += 1;
-                i += 1;
-            }
-            0x1b => {
-                if let Some(&next) = bytes.get(i + 1) {
-                    if matches!(next, b'D' | b'E') {
-                        scrolls += 1;
-                        i += 2;
-                    } else if next == b'[' {
-                        let mut j = i + 2;
-                        while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
-                            j += 1;
-                        }
-                        if j < bytes.len() {
-                            if bytes[j] == b'S' {
-                                scrolls += 1;
-                            }
-                            i = j + 1;
-                        } else {
-                            i = bytes.len();
-                        }
-                    } else {
-                        i += 2;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            0x9b => {
-                let mut j = i + 1;
-                while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
-                    j += 1;
-                }
-                if j < bytes.len() {
-                    if bytes[j] == b'S' {
-                        scrolls += 1;
-                    }
-                    i = j + 1;
-                } else {
-                    i = bytes.len();
-                }
-            }
-            0x20..=0x7e | 0x80..=0xff => {
-                wrap_bytes += 1;
-                if wrap_bytes >= cols {
-                    wrap_bytes -= cols;
-                    scrolls += 1;
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-        if scrolls >= budget {
-            return i;
-        }
-    }
-    bytes.len()
-}
-
-fn measure_scroll_delta(
-    term: &VtTerminal,
-    has_scrollback: bool,
-    rows: usize,
-    top: Option<&TrackedGridRef>,
-    bottom: Option<&TrackedGridRef>,
-) -> usize {
-    let history = term.scrollback_rows() as i64;
-    if !has_scrollback {
-        // Without scrollback (alternate screen or `scrollback == 0`),
-        // full-screen scrolling rotates rows out via `eraseRow(Active(0))`,
-        // leaving a pin on row 0 at `y == 0` while the bottom-row pin moves up
-        // by the scrolled distance.
-        if let Some((_, y)) = bottom.and_then(|pin| pin.point(GridPointTag::Screen)) {
-            let old_line = (rows as i64) - 1;
-            let new_line = i64::from(y) - history;
-            return (old_line - new_line).max(0) as usize;
-        }
-        return if rows <= 1 {
-            usize::from(
-                top.and_then(|pin| pin.point(GridPointTag::Screen))
-                    .is_none(),
-            )
-        } else {
-            rows
-        };
-    }
-    if let Some((_, y)) = top.and_then(|pin| pin.point(GridPointTag::Screen)) {
-        let new_line = i64::from(y) - history;
-        return (-new_line).max(0) as usize;
-    }
-    if let Some((_, y)) = bottom.and_then(|pin| pin.point(GridPointTag::Screen)) {
-        let old_line = (rows as i64) - 1;
-        let new_line = i64::from(y) - history;
-        return (old_line - new_line).max(0) as usize;
-    }
-    term.scrollback_rows().saturating_add(rows)
 }
 
 /// How far the content has moved up since the terminal was last rebuilt.
